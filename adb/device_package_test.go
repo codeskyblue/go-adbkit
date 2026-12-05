@@ -78,8 +78,8 @@ func TestInstallAbbExecFailureReturnsDeviceOutput(t *testing.T) {
 	if err == nil {
 		t.Fatal("Install() error = nil, want the device failure output")
 	}
-	if !strings.Contains(err.Error(), "INSTALL_FAILED_DEPRECATED_SDK_VERSION") {
-		t.Fatalf("Install() error = %q, want it to include the device failure", err)
+	if got, want := err.Error(), strings.TrimSpace(failure); got != want {
+		t.Fatalf("Install() error = %q, want %q", got, want)
 	}
 	if err := client.Conn.CheckRequest(); err != nil {
 		t.Fatalf("CheckRequest error = %v", err)
@@ -88,15 +88,15 @@ func TestInstallAbbExecFailureReturnsDeviceOutput(t *testing.T) {
 
 func TestPmResult(t *testing.T) {
 	tests := []struct {
-		name    string
-		output  string
-		wantOK  bool
-		wantErr string
+		name      string
+		output    string
+		wantOK    bool
+		wantError string
 	}{
 		{name: "success", output: "Success\n", wantOK: true},
 		{name: "success after streamed install", output: "Performing Streamed Install\nSuccess\n", wantOK: true},
-		{name: "failure", output: "Failure [INSTALL_FAILED_INVALID_APK]\n", wantErr: "INSTALL_FAILED_INVALID_APK"},
-		{name: "empty", output: "  \n", wantErr: "no output from device"},
+		{name: "failure", output: "Failure [INSTALL_FAILED_INVALID_APK]\n", wantError: "Failure [INSTALL_FAILED_INVALID_APK]"},
+		{name: "empty", output: "  \n", wantError: "adb install failed: no output from device"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -104,14 +104,14 @@ func TestPmResult(t *testing.T) {
 			if ok != tt.wantOK {
 				t.Fatalf("pmResult() ok = %v, want %v", ok, tt.wantOK)
 			}
-			if tt.wantErr == "" {
+			if tt.wantError == "" {
 				if err != nil {
 					t.Fatalf("pmResult() error = %v, want nil", err)
 				}
 				return
 			}
-			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("pmResult() error = %v, want it to include %q", err, tt.wantErr)
+			if err == nil || err.Error() != tt.wantError {
+				t.Fatalf("pmResult() error = %v, want %q", err, tt.wantError)
 			}
 		})
 	}

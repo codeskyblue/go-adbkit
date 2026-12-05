@@ -1,6 +1,7 @@
 package adb
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -128,17 +129,17 @@ func (d *Device) installUsingAbbExec(apkPath string) (bool, error) {
 
 // pmResult interprets the output of a package manager command. A rejected
 // install still exits with status 0, so the device's "Failure [...]" line is
-// the only place the reason lives; returning it as the error lets callers show
-// why the package was refused.
+// the only place the reason lives; returning it verbatim as the error lets
+// callers show why the package was refused without duplicating the wording.
 func pmResult(operation, output string) (bool, error) {
 	trimmed := strings.TrimSpace(output)
 	if strings.Contains(trimmed, "Success") {
 		return true, nil
 	}
 	if trimmed == "" {
-		trimmed = "no output from device"
+		return false, fmt.Errorf("%s failed: no output from device", operation)
 	}
-	return false, fmt.Errorf("%s failed: %s", operation, trimmed)
+	return false, errors.New(trimmed)
 }
 
 // installUsingPush installs APK using traditional push + pm install method
