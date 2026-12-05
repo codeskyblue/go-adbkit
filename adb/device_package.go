@@ -123,8 +123,22 @@ func (d *Device) installUsingAbbExec(apkPath string) (bool, error) {
 		return false, err
 	}
 
-	output := string(data)
-	return strings.Contains(output, "Success"), nil
+	return pmResult("adb install", string(data))
+}
+
+// pmResult interprets the output of a package manager command. A rejected
+// install still exits with status 0, so the device's "Failure [...]" line is
+// the only place the reason lives; returning it as the error lets callers show
+// why the package was refused.
+func pmResult(operation, output string) (bool, error) {
+	trimmed := strings.TrimSpace(output)
+	if strings.Contains(trimmed, "Success") {
+		return true, nil
+	}
+	if trimmed == "" {
+		trimmed = "no output from device"
+	}
+	return false, fmt.Errorf("%s failed: %s", operation, trimmed)
 }
 
 // installUsingPush installs APK using traditional push + pm install method
@@ -152,7 +166,7 @@ func (d *Device) installUsingPush(apkPath string) (bool, error) {
 	// Clean up
 	d.RunCommand(fmt.Sprintf("rm -f %s", tempPath))
 
-	return strings.Contains(output, "Success"), nil
+	return pmResult("adb install", output)
 }
 
 // InstallRemote installs an APK that's already on the device
@@ -164,7 +178,7 @@ func (d *Device) InstallRemote(apkPath string) (bool, error) {
 	}
 	output := strings.TrimSpace(string(data))
 	d.Shell(fmt.Sprintf("rm -f %s", apkPath))
-	return strings.Contains(output, "Success"), nil
+	return pmResult("adb install", output)
 }
 
 // Uninstall uninstalls a package from the device
@@ -174,7 +188,7 @@ func (d *Device) Uninstall(pkg string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return strings.Contains(string(data), "Success"), nil
+	return pmResult("adb uninstall", string(data))
 }
 
 // IsInstalled checks if a package is installed
