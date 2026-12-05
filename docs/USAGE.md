@@ -28,7 +28,13 @@ adb connect <your-ip>:6174
 - `-port <port>`: 监听端口（默认: 6174）
 - `-adb-host <host>`: ADB 服务器地址（默认: 127.0.0.1）
 - `-adb-port <port>`: ADB 服务器端口（默认: 5037）
+- `-adb-key <path>`: 额外的 ADB 公钥文件（adbkey.pub 格式），可重复指定；签名匹配的客户端会被直接放行
 - `--verbose`: 启用详细日志，显示 ADB 协议调试信息
+
+> Bridge 默认会加载本机的 `~/.android/adbkey.pub`。这样 `adb connect` 时 ADB 客户端
+> 发送的签名能被立即接受，不会出现“连接成功但提示 failed to authenticate”的情况。
+> 如果 ADB 客户端在另一台机器上，请用 `-adb-key` 传入该机器的 `adbkey.pub`，
+> 或通过 `Config.KnownPublicKeys` 配置。
 
 ### 2. 作为 Go 库使用
 
@@ -157,23 +163,32 @@ func main() {
 
 ## API 文档
 
-### Bridge 选项
+### Bridge 配置
 
-| 函数 | 说明 | 默认值 |
+配置通过 `Bridge.Config`（`Config` 结构体）完成。
+
+| 字段 | 说明 | 默认值 |
 |------|------|--------|
-| `WithPort(port int)` | 设置 TCP 监听端口 | 6174 |
-| `WithADBHost(host string)` | 设置 ADB 服务器地址 | "127.0.0.1" |
-| `WithADBPort(port int)` | 设置 ADB 服务器端口 | 5037 |
-| `WithAuthHandler(handler AuthHandler)` | 设置自定义认证处理器 | 总是接受 |
+| `Port int` | TCP 监听端口 | 6174 |
+| `ADBHost string` | ADB 服务器地址 | "127.0.0.1" |
+| `ADBPort int` | ADB 服务器端口 | 5037 |
+| `AuthHandler AuthHandler` | 自定义认证处理器 | `nil`（接受所有客户端） |
+| `KnownPublicKeys []string` | 预授权公钥（adbkey.pub 格式），签名匹配时直接放行 | 本机 `~/.android/adbkey.pub` |
+
+`KnownPublicKeys` 为 `nil` 时自动加载本机 ADB 公钥；显式设置为空切片可禁用该行为。
+通过 `AuthHandler` 接受的公钥会被记住，后续连接可直接用签名认证。
+
+`AuthHandler` 为 `nil`（默认）时不校验签名，直接接受首次连接，`adb connect` 立即返回成功。
+设置 `AuthHandler` 后进入严格模式：未知公钥第一次连接仍需要走一次公钥交换，
+通过处理器接受后会被记住，之后连接直接用签名认证。
 
 ### Bridge 方法
 
-#### `NewBridge(serial string, options ...BridgeOption) *Bridge`
+#### `NewBridge(serial string) *Bridge`
 创建一个新的 bridge 实例。
 
 **参数:**
 - `serial`: 设备序列号
-- `options`: 可选配置项
 
 **返回:**
 - `*Bridge`: Bridge 实例
@@ -265,6 +280,19 @@ for _, serial := range devices {
 ### 设备未授权
 - 接受 Android 设备上的授权提示
 - 或实现自定义认证处理器自动接受
+
+### `adb connect` 提示 `failed to authenticate to ...`，但设备已连接
+- **默认配置（`AuthHandler == nil`）**：bridge 直接接受首次签名，不会出现该提示。
+- **设置了自定义 `AuthHandler`**：未知公钥的第一次连接仍会出现一次该提示。这是 ADB 客户端
+  自身的行为：它在回退发送公钥时就把传输标记为未授权，`adb connect` 随即返回失败，
+  之后才轮到 bridge 的认证处理器决定是否接受。真机通过 TCP 首次连接（主机公钥未被设备
+  记录）时行为相同；USB 首次连接没有 `adb connect` 这条命令，所以看不到该提示。
+- 想消除严格模式下的首次提示，提前让 bridge 认识客户端公钥即可：
+  - 默认读取运行 bridge 的机器的 `~/.android/adbkey.pub`
+  - ADB 客户端在另一台机器时，用 `-adb-key <path>` 传入该机器的 `adbkey.pub`
+  - 或通过 `Config.KnownPublicKeys` 配置同样的公钥
+
+匹配到已知公钥后，`adb connect` 直接返回 `connected to ...`。
 
 ## 架构说明
 

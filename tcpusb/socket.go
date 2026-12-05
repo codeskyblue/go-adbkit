@@ -2,8 +2,6 @@ package tcpusb
 
 import (
 	"crypto/rand"
-	"crypto/rsa"
-	"crypto/sha1"
 	"encoding/base64"
 	"fmt"
 	"log/slog"
@@ -24,7 +22,13 @@ const (
 	TOKEN_LENGTH = 20
 )
 
-// AuthHandler is called when a device attempts to authenticate
+// AuthHandler is called when a client presents a public key that is not
+// already known. Returning nil accepts the key; the key is then remembered so
+// later connections can authenticate by signature without calling the handler.
+//
+// A nil AuthHandler means the bridge accepts every key: unknown signatures are
+// accepted directly and the public-key exchange is skipped. Set a handler to
+// actually authorize clients.
 type AuthHandler func(publicKey []byte) error
 
 // Socket represents a connection from an ADB client
@@ -32,6 +36,7 @@ type Socket struct {
 	device        *adb.Device
 	conn          net.Conn
 	authHandler   AuthHandler
+	knownKeys     *keyStore
 	reader        *PacketReader
 	version       uint32
 	maxPayload    uint32
@@ -47,19 +52,20 @@ type Socket struct {
 	writeMu       sync.Mutex
 }
 
-// NewSocket creates a new socket instance
+// NewSocket creates a new socket instance.
+//
+// Signatures are not checked against known keys here; use newSocket with a
+// keyStore to let a Server accept known keys without the public-key exchange.
 func NewSocket(device *adb.Device, conn net.Conn, authHandler AuthHandler) *Socket {
-	if authHandler == nil {
-		authHandler = func(publicKey []byte) error {
-			// Default: always accept
-			return nil
-		}
-	}
+	return newSocket(device, conn, authHandler, nil)
+}
 
+func newSocket(device *adb.Device, conn net.Conn, authHandler AuthHandler, knownKeys *keyStore) *Socket {
 	socket := &Socket{
 		device:        device,
 		conn:          conn,
 		authHandler:   authHandler,
+		knownKeys:     knownKeys,
 		reader:        NewPacketReader(conn),
 		version:       1,
 		maxPayload:    4096,
@@ -200,8 +206,7 @@ func (s *Socket) handleConnectionPacket(packet *Packet) error {
 	slog.Debug("Created challenge", "token", base64.StdEncoding.EncodeToString(token))
 	slog.Debug("O:A_AUTH")
 
-	authPacket := Assemble(A_AUTH, AUTH_TOKEN, 0, token)
-	return s.Write(authPacket)
+	return s.writeAuthToken(token)
 }
 
 func (s *Socket) handleAuthPacket(packet *Packet) error {
@@ -209,27 +214,47 @@ func (s *Socket) handleAuthPacket(packet *Packet) error {
 
 	switch packet.Arg0 {
 	case AUTH_SIGNATURE:
-		// Store first signature
+		// Store first signature, ignore the rest
 		s.mu.Lock()
 		if s.signature == nil {
 			s.signature = packet.Data
 			slog.Debug("Received signature", "signature", base64.StdEncoding.EncodeToString(packet.Data))
 		}
+		signature := s.signature
+		token := s.token
 		s.mu.Unlock()
-		// return s.sendCNXN()
+
+		if len(signature) == 0 {
+			return ErrAuthFailed
+		}
+
+		// Accept the signature immediately when it was made with a key we
+		// already know. Otherwise adb treats this second AUTH_TOKEN as a failed
+		// authentication and reports "failed to authenticate" even though it
+		// connects after falling back to sending its public key.
+		if s.knownKeys.verify(token, signature) {
+			slog.Debug("Signature verified with a known public key")
+			return s.acceptConnection()
+		}
+
+		// With no AuthHandler every key is accepted anyway. Accept the
+		// unverified signature directly so even the first connection reports
+		// success instead of going through the public-key fallback.
+		if s.authHandler == nil {
+			slog.Debug("No AuthHandler configured; accepting signature without verification")
+			return s.acceptConnection()
+		}
 
 		slog.Debug("O:A_AUTH")
-		token := s.token
-		authPacket := Assemble(A_AUTH, AUTH_TOKEN, 0, token)
-		return s.Write(authPacket)
+		return s.writeAuthToken(token)
 
 	case AUTH_RSAPUBLICKEY:
 		s.mu.Lock()
 		signature := s.signature
-		_ = s.token // token
+		token := s.token
 		s.mu.Unlock()
 
-		if signature == nil {
+		if len(signature) == 0 {
 			return ErrAuthFailed
 		}
 
@@ -239,18 +264,45 @@ func (s *Socket) handleAuthPacket(packet *Packet) error {
 
 		slog.Debug("Received RSA public key")
 
-		// For simplicity, we'll skip actual RSA verification in this implementation
-		// In production, you should verify the signature properly
-
-		// Call auth handler
-		if err := s.authHandler(packet.Data); err != nil {
+		publicKey, err := ParsePublicKey(string(packet.Data))
+		if err != nil {
+			slog.Debug("Unable to parse RSA public key", "error", err)
 			return ErrAuthFailed
 		}
-		s.authorized = true
-		return s.sendCNXN()
+		if !publicKey.Verify(token, signature) {
+			slog.Debug("Signature mismatch")
+			return ErrAuthFailed
+		}
+
+		// Call auth handler
+		if s.authHandler != nil {
+			if err := s.authHandler(packet.Data); err != nil {
+				slog.Debug("Connection rejected by auth handler", "error", err)
+				return ErrAuthFailed
+			}
+		}
+
+		// Remember the key so later connections from the same client are
+		// authenticated by signature without the round trip.
+		s.knownKeys.add(publicKey)
+
+		return s.acceptConnection()
 	default:
 		return fmt.Errorf("unknown authentication method: %d", packet.Arg0)
 	}
+}
+
+func (s *Socket) writeAuthToken(token []byte) error {
+	return s.Write(Assemble(A_AUTH, AUTH_TOKEN, 0, token))
+}
+
+// acceptConnection marks the socket as authorized and sends CNXN.
+func (s *Socket) acceptConnection() error {
+	s.mu.Lock()
+	s.authorized = true
+	s.mu.Unlock()
+
+	return s.sendCNXN()
 }
 
 // CNXN means "connection"
@@ -259,8 +311,9 @@ func (s *Socket) sendCNXN() error {
 	s.mu.Lock()
 	version := s.version
 	maxPayload := s.maxPayload
-	deviceID := s.getDeviceID()
 	s.mu.Unlock()
+
+	deviceID := s.getDeviceID()
 
 	slog.Debug("O:A_CNXN")
 	cnxnPacket := Assemble(A_CNXN, Swap32(version), maxPayload, deviceID)
@@ -336,17 +389,13 @@ func (s *Socket) forwardServicePacket(packet *Packet) error {
 func (s *Socket) getDeviceID() []byte {
 	// Create a simple device ID
 	// In production, you should get actual device properties
-	serial, err := s.device.Serial()
-	if err != nil {
-		serial = "unknown"
+	serial := "unknown"
+	if s.device != nil {
+		if got, err := s.device.Serial(); err == nil {
+			serial = got
+		}
 	}
 	deviceID := fmt.Sprintf("device::ro.product.name=adb-bridge;ro.product.model=%s;ro.product.device=%s;\x00",
 		serial, serial)
 	return []byte(deviceID)
-}
-
-// verifySignature verifies an RSA signature (simplified version)
-func verifySignature(publicKey *rsa.PublicKey, token, signature []byte) error {
-	hash := sha1.Sum(token)
-	return rsa.VerifyPKCS1v15(publicKey, 0, hash[:], signature)
 }

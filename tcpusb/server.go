@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 
 	"github.com/codeskyblue/go-adbkit/adb"
@@ -13,6 +14,7 @@ import (
 type Server struct {
 	device      *adb.Device
 	authHandler AuthHandler
+	knownKeys   *keyStore
 	listener    net.Listener
 	connections []*Socket
 	mu          sync.Mutex
@@ -24,9 +26,41 @@ func NewServer(device *adb.Device, authHandler AuthHandler) *Server {
 	return &Server{
 		device:      device,
 		authHandler: authHandler,
+		knownKeys:   newKeyStore(),
 		connections: make([]*Socket, 0),
 		closed:      false,
 	}
+}
+
+// SetKnownPublicKeys replaces the set of pre-authorized public keys.
+//
+// Keys are in the same format as ~/.android/adbkey.pub. A signature made with
+// one of these keys is accepted without asking the client for its public key,
+// so adb does not report "failed to authenticate" on connect. Keys accepted
+// later through the auth handler are remembered for subsequent connections.
+func (srv *Server) SetKnownPublicKeys(keys []string) error {
+	store := newKeyStore()
+	index := 0
+	for _, raw := range keys {
+		// Accept whole files as well as individual keys; a file may contain
+		// one key per line.
+		for _, line := range strings.Split(raw, "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			key, err := ParsePublicKey(line)
+			if err != nil {
+				return fmt.Errorf("known public key %d: %w", index, err)
+			}
+			store.add(key)
+			index++
+		}
+	}
+
+	srv.mu.Lock()
+	srv.knownKeys = store
+	srv.mu.Unlock()
+	return nil
 }
 
 // Listen starts listening on the specified address
@@ -57,9 +91,8 @@ func (srv *Server) Listen(address string) error {
 			continue
 		}
 
-		socket := NewSocket(srv.device, conn, srv.authHandler)
-
 		srv.mu.Lock()
+		socket := newSocket(srv.device, conn, srv.authHandler, srv.knownKeys)
 		srv.connections = append(srv.connections, socket)
 		srv.mu.Unlock()
 
@@ -67,12 +100,12 @@ func (srv *Server) Listen(address string) error {
 			defer func() {
 				srv.mu.Lock()
 				defer srv.mu.Unlock()
-				
+
 				// Skip cleanup if server is already closed
 				if srv.closed {
 					return
 				}
-				
+
 				// Remove from connections
 				for i, s := range srv.connections {
 					if s == socket {
@@ -92,7 +125,7 @@ func (srv *Server) Listen(address string) error {
 // Close closes the server
 func (srv *Server) Close() error {
 	srv.mu.Lock()
-	
+
 	if srv.closed {
 		srv.mu.Unlock()
 		return nil
