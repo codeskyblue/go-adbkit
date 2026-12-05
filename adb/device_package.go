@@ -64,6 +64,14 @@ func (d *Device) hasAbbExecFeature() (bool, error) {
 	return d.HasFeature("abb_exec")
 }
 
+// abbExecInstallCommand builds the abb_exec service name for a streaming
+// install. abb_exec separates its arguments with NUL bytes (ABB_ARG_DELIMETER
+// in adb), not spaces; space-separated arguments make adbd look for a service
+// that does not exist.
+func abbExecInstallCommand(size int64) string {
+	return fmt.Sprintf("abb_exec:package\x00install\x00-r\x00-S\x00%d", size)
+}
+
 // installUsingAbbExec installs APK using the abb_exec feature (streaming install)
 func (d *Device) installUsingAbbExec(apkPath string) (bool, error) {
 	// Open the local APK file
@@ -79,9 +87,7 @@ func (d *Device) installUsingAbbExec(apkPath string) (bool, error) {
 		return false, err
 	}
 
-	// Build abb_exec command
-	// Format: abb_exec:package install -S <size>
-	cmd := fmt.Sprintf("abb_exec:package install -S %d", fileInfo.Size())
+	cmd := abbExecInstallCommand(fileInfo.Size())
 
 	// Create transport and send command
 	transport, err := d.Transport()
@@ -96,7 +102,7 @@ func (d *Device) installUsingAbbExec(apkPath string) (bool, error) {
 
 	// Check if command was accepted
 	reply := make([]byte, 4)
-	if _, err := transport.Read(reply); err != nil {
+	if _, err := io.ReadFull(transport, reply); err != nil {
 		return false, err
 	}
 
