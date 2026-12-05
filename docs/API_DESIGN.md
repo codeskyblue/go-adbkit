@@ -19,10 +19,11 @@ API 设计遵循以下原则：
 
 ```go
 type Config struct {
-    Port        int          // TCP 端口 (默认: 6174)
-    ADBHost     string       // ADB 服务器地址 (默认: 127.0.0.1)
-    ADBPort     int          // ADB 服务器端口 (默认: 5037)
-    AuthHandler AuthHandler  // 认证处理器函数
+    Port            int          // TCP 端口 (默认: 6174)
+    ADBHost         string       // ADB 服务器地址 (默认: 127.0.0.1)
+    ADBPort         int          // ADB 服务器端口 (默认: 5037)
+    AuthHandler     AuthHandler  // 认证处理器；nil 表示接受所有客户端
+    KnownPublicKeys []string     // 预授权公钥 (adbkey.pub 格式)
 }
 ```
 
@@ -107,12 +108,15 @@ func DefaultConfig() Config {
         Port:    6174,
         ADBHost: "127.0.0.1",
         ADBPort: 5037,
-        AuthHandler: func(publicKey []byte) error {
-            return nil  // 接受所有连接
+        // AuthHandler 为 nil：接受所有客户端，首次连接直接成功
+        KnownPublicKeys: []string{
+            // 本机 ~/.android/adbkey.pub 的内容
         },
     }
 }
 ```
+
+设置 `AuthHandler` 后进入严格模式：未知公钥的首次连接需要先发送公钥，由处理器决定是否接受。
 
 用于获取默认配置，也可用于重置配置：
 
