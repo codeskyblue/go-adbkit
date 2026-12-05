@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 )
 
 // GetPackages gets the list of packages installed on the device
@@ -42,22 +43,87 @@ func (d *Device) ClearPackageData(pkg string) (bool, error) {
 	return true, nil
 }
 
-// Install installs an APK file to the device
+// InstallProgress reports how much of the package has been streamed to the
+// device. Total is the package size in bytes.
+type InstallProgress struct {
+	Sent  int64
+	Total int64
+}
+
+// InstallProgressFunc receives throttled install progress updates. The final
+// update always has Sent == Total, even when the device later rejects the
+// package.
+type InstallProgressFunc func(InstallProgress)
+
+// installProgressInterval throttles progress callbacks so a fast copy does not
+// emit an update per read.
+const installProgressInterval = 100 * time.Millisecond
+
+// Install installs an APK file to the device.
 func (d *Device) Install(apkPath string) (bool, error) {
+	return d.InstallWithProgress(apkPath, nil)
+}
+
+// InstallWithProgress installs an APK file and reports how many package bytes
+// have been streamed to the device. Reaching Total only means the transfer
+// finished; the package manager still verifies and commits the install, and a
+// rejected package is reported through the returned error.
+func (d *Device) InstallWithProgress(apkPath string, onProgress InstallProgressFunc) (bool, error) {
 	// Check if abb_exec feature is available
 	hasAbbExec, err := d.hasAbbExecFeature()
 	if err != nil {
 		// If we can't check features, try traditional method
-		return d.installUsingPush(apkPath)
+		return d.installUsingPush(apkPath, onProgress)
 	}
 
 	if hasAbbExec {
 		// Use modern abb_exec method (faster, no intermediate file)
-		return d.installUsingAbbExec(apkPath)
+		return d.installUsingAbbExec(apkPath, onProgress)
 	}
 
 	// Fall back to traditional push + install method
-	return d.installUsingPush(apkPath)
+	return d.installUsingPush(apkPath, onProgress)
+}
+
+// progressReader reports read progress while a package streams to the device.
+type progressReader struct {
+	r        io.Reader
+	total    int64
+	sent     int64
+	lastSent int64
+	lastAt   time.Time
+	report   InstallProgressFunc
+}
+
+func newProgressReader(r io.Reader, total int64, report InstallProgressFunc) *progressReader {
+	p := &progressReader{r: r, total: total, lastAt: time.Now(), report: report}
+	p.reportProgress(true)
+	return p
+}
+
+func (p *progressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	p.sent += int64(n)
+	if err == io.EOF {
+		p.reportProgress(true)
+	} else {
+		p.reportProgress(false)
+	}
+	return n, err
+}
+
+func (p *progressReader) reportProgress(force bool) {
+	if p.report == nil {
+		return
+	}
+	if !force {
+		if p.sent == p.lastSent || time.Since(p.lastAt) < installProgressInterval {
+			return
+		}
+	}
+	p.lastSent = p.sent
+	p.lastAt = time.Now()
+	p.report(InstallProgress{Sent: p.sent, Total: p.total})
 }
 
 // hasAbbExecFeature checks if the device supports abb_exec feature
@@ -74,7 +140,7 @@ func abbExecInstallCommand(size int64) string {
 }
 
 // installUsingAbbExec installs APK using the abb_exec feature (streaming install)
-func (d *Device) installUsingAbbExec(apkPath string) (bool, error) {
+func (d *Device) installUsingAbbExec(apkPath string, onProgress InstallProgressFunc) (bool, error) {
 	// Open the local APK file
 	file, err := os.Open(apkPath)
 	if err != nil {
@@ -113,7 +179,8 @@ func (d *Device) installUsingAbbExec(apkPath string) (bool, error) {
 	}
 
 	// Stream the APK content
-	_, err = io.Copy(transport, file)
+	reader := newProgressReader(file, fileInfo.Size(), onProgress)
+	_, err = io.Copy(transport, reader)
 	if err != nil {
 		return false, err
 	}
@@ -143,7 +210,7 @@ func pmResult(operation, output string) (bool, error) {
 }
 
 // installUsingPush installs APK using traditional push + pm install method
-func (d *Device) installUsingPush(apkPath string) (bool, error) {
+func (d *Device) installUsingPush(apkPath string, onProgress InstallProgressFunc) (bool, error) {
 	// Open the local APK file
 	file, err := os.Open(apkPath)
 	if err != nil {
@@ -151,9 +218,15 @@ func (d *Device) installUsingPush(apkPath string) (bool, error) {
 	}
 	defer file.Close()
 
+	fileInfo, err := file.Stat()
+	if err != nil {
+		return false, err
+	}
+
 	// Push to temporary location on device
 	tempPath := "/data/local/tmp/install.apk"
-	err = d.Push(file, tempPath, 0644)
+	reader := newProgressReader(file, fileInfo.Size(), onProgress)
+	err = d.Push(reader, tempPath, 0644)
 	if err != nil {
 		return false, err
 	}
