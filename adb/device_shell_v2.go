@@ -96,7 +96,7 @@ func (d *Device) ShellV2WithOptionsContext(ctx context.Context, command string, 
 	status, err := transport.SendCommand(buildShellV2Service(command, opts))
 	if err != nil {
 		transport.Close()
-		return nil, err
+		return nil, contextError(ctx, err)
 	}
 	if status != StatusOkay {
 		msg, _ := readLengthPrefixed(transport)
