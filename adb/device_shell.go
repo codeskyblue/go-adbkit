@@ -24,7 +24,7 @@ func (d *Device) ShellContext(ctx context.Context, command string) (net.Conn, er
 	status, err := transport.SendCommand(cmd)
 	if err != nil {
 		transport.Close()
-		return nil, err
+		return nil, contextError(ctx, err)
 	}
 	if status != StatusOkay {
 		transport.Close()
@@ -74,6 +74,6 @@ func readAllWithContext(ctx context.Context, conn net.Conn) ([]byte, error) {
 		conn.Close()
 		return nil, ctx.Err()
 	case res := <-resultChan:
-		return res.data, res.err
+		return res.data, contextError(ctx, res.err)
 	}
 }
