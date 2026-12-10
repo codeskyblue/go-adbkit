@@ -94,6 +94,10 @@ func main() {
 
 #### 自定义认证
 
+> 默认（不设置 `AuthHandler`）时，bridge 信任任意 host key，行为等同于设备已经授权过这把钥匙：`adb connect` 直接返回 `connected to`，不会出现 `failed to authenticate`。
+>
+> 设置 `AuthHandler` 后，bridge 会先拒绝签名、要求 host 发送公钥，再由 handler 决定是否接受。这和真实设备首次连接一样，未被接受的 key 会先看到 `failed to authenticate` / `unauthorized`。
+
 ```go
 package main
 
@@ -165,12 +169,12 @@ func main() {
 
 ### Bridge 配置
 
-配置通过 `Bridge.Config`（`Config` 结构体）完成。
+`Bridge` 的配置通过 `Config` 结构体设置（`bridge.Config.xxx = ...`），`NewBridge` 会自动填入 `DefaultConfig()` 的默认值：
 
 | 字段 | 说明 | 默认值 |
 |------|------|--------|
 | `Port int` | TCP 监听端口 | 6174 |
-| `ADBHost string` | ADB 服务器地址 | "127.0.0.1" |
+| `ADBHost string` | ADB 服务器地址 | `"127.0.0.1"` |
 | `ADBPort int` | ADB 服务器端口 | 5037 |
 | `AuthHandler AuthHandler` | 自定义认证处理器 | `nil`（接受所有客户端） |
 | `KnownPublicKeys []string` | 预授权公钥（adbkey.pub 格式），签名匹配时直接放行 | 本机 `~/.android/adbkey.pub` |
@@ -185,7 +189,7 @@ func main() {
 ### Bridge 方法
 
 #### `NewBridge(serial string) *Bridge`
-创建一个新的 bridge 实例。
+创建一个新的 bridge 实例，使用 `DefaultConfig()` 作为初始配置。
 
 **参数:**
 - `serial`: 设备序列号
@@ -213,6 +217,38 @@ func main() {
 
 **返回:**
 - `error`: 错误信息
+
+#### `Serve(listener net.Listener) error`
+在已有 listener 上提供服务(阻塞调用),便于自行控制监听地址或做测试。
+
+#### `SetSerial(serial string)`
+设置 CNXN banner 中使用的设备序列号,避免启动时查询 adb server。
+
+### Server 调优
+
+需要调节超时或明确指定 serial 时,可以直接创建 `Server`:
+
+```go
+server := tcpusb.NewServerWithOptions(device, authHandler, tcpusb.ServerOptions{
+    Serial:           "device-serial",
+    HandshakeTimeout: 10 * time.Second,
+    WriteTimeout:     30 * time.Second,
+    KeepAlivePeriod:  30 * time.Second,
+})
+```
+
+| 选项 | 说明 | 默认值 |
+|------|------|--------|
+| `Serial` | CNXN banner 中的设备序列号;为空时启动时查询一次 adb server | 自动查询 |
+| `HandshakeTimeout` | 客户端完成 CNXN/AUTH 握手的时限 | 10s |
+| `WriteTimeout` | 单次写给客户端的超时 | 30s |
+| `KeepAlivePeriod` | TCP keepalive 周期,用于发现半开连接 | 30s |
+
+行为说明:
+
+- 握手超时或写超时会主动断开连接,避免半开连接长期占用资源;正常空闲的 ADB 连接不会被主动回收。
+- 底层设备(`host:transport:<serial>`)不可用时,先给客户端回 `CLSE` 再关闭整条连接,远端可以 `adb disconnect` 后干净重连,不会卡在 `offline`。
+- 单个 service 的失败(设备返回 FAIL、写失败、重复/迟到包)只关闭该 service,不影响同一连接上的其他 service。
 
 #### `Addr() net.Addr`
 返回监听地址。

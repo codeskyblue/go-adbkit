@@ -3,10 +3,12 @@ package tcpusb
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/codeskyblue/go-adbkit/adb"
 )
@@ -22,6 +24,8 @@ const (
 	TOKEN_LENGTH = 20
 )
 
+var errSocketEnded = errors.New("socket ended")
+
 // AuthHandler is called when a client presents a public key that is not
 // already known. Returning nil accepts the key; the key is then remembered so
 // later connections can authenticate by signature without calling the handler.
@@ -31,63 +35,86 @@ const (
 // actually authorize clients.
 type AuthHandler func(publicKey []byte) error
 
-// Socket represents a connection from an ADB client
-type Socket struct {
-	device        *adb.Device
-	conn          net.Conn
-	authHandler   AuthHandler
-	knownKeys     *keyStore
-	reader        *PacketReader
-	version       uint32
-	maxPayload    uint32
-	authorized    bool
-	syncToken     *RollingCounter
-	remoteID      *RollingCounter
-	services      *ServiceMap
-	remoteAddress string
-	token         []byte
-	signature     []byte
-	ended         bool
-	mu            sync.Mutex
-	writeMu       sync.Mutex
+// socket represents a connection from an ADB client.
+type socket struct {
+	device           *adb.Device
+	conn             net.Conn
+	authHandler      AuthHandler
+	knownKeys        *keyStore
+	reader           *PacketReader
+	version          uint32
+	maxPayload       uint32
+	authorized       bool
+	handshakeDone    bool
+	deviceID         []byte
+	handshakeTimeout time.Duration
+	writeTimeout     time.Duration
+	syncToken        *rollingCounter
+	remoteID         *rollingCounter
+	services         *serviceMap
+	token            []byte
+	signature        []byte
+	ended            bool
+	mu               sync.Mutex
+	writeMu          sync.Mutex
 }
 
-// NewSocket creates a new socket instance.
-//
-// Signatures are not checked against known keys here; use newSocket with a
-// keyStore to let a Server accept known keys without the public-key exchange.
-func NewSocket(device *adb.Device, conn net.Conn, authHandler AuthHandler) *Socket {
-	return newSocket(device, conn, authHandler, nil)
-}
-
-func newSocket(device *adb.Device, conn net.Conn, authHandler AuthHandler, knownKeys *keyStore) *Socket {
-	socket := &Socket{
-		device:        device,
-		conn:          conn,
-		authHandler:   authHandler,
-		knownKeys:     knownKeys,
-		reader:        NewPacketReader(conn),
-		version:       1,
-		maxPayload:    4096,
-		authorized:    false,
-		syncToken:     NewRollingCounter(UINT32_MAX),
-		remoteID:      NewRollingCounter(UINT32_MAX),
-		services:      NewServiceMap(),
-		remoteAddress: conn.RemoteAddr().String(),
-		ended:         false,
+// newSocket creates a socket from a client connection.
+func newSocket(device *adb.Device, conn net.Conn, authHandler AuthHandler, opts ServerOptions, deviceID []byte, knownKeys *keyStore) *socket {
+	if opts.HandshakeTimeout <= 0 {
+		opts.HandshakeTimeout = DefaultHandshakeTimeout
+	}
+	if opts.WriteTimeout <= 0 {
+		opts.WriteTimeout = DefaultWriteTimeout
+	}
+	if opts.KeepAlivePeriod <= 0 {
+		opts.KeepAlivePeriod = DefaultKeepAlivePeriod
+	}
+	if deviceID == nil {
+		deviceID = buildDeviceID("unknown")
 	}
 
-	// Set TCP_NODELAY
+	s := &socket{
+		device:           device,
+		conn:             conn,
+		authHandler:      authHandler,
+		knownKeys:        knownKeys,
+		reader:           NewPacketReader(conn),
+		version:          1,
+		maxPayload:       4096,
+		deviceID:         deviceID,
+		handshakeTimeout: opts.HandshakeTimeout,
+		writeTimeout:     opts.WriteTimeout,
+		syncToken:        newRollingCounter(UINT32_MAX),
+		remoteID:         newRollingCounter(UINT32_MAX),
+		services:         newServiceMap(),
+	}
+
 	if tcpConn, ok := conn.(*net.TCPConn); ok {
-		tcpConn.SetNoDelay(true)
+		_ = tcpConn.SetNoDelay(true)
+		_ = tcpConn.SetKeepAlive(true)
+		_ = tcpConn.SetKeepAlivePeriod(opts.KeepAlivePeriod)
 	}
 
-	return socket
+	return s
 }
 
-// Start begins processing packets
-func (s *Socket) Start() error {
+// buildDeviceID builds the CNXN banner for the given serial.
+func buildDeviceID(serial string) []byte {
+	if serial == "" {
+		serial = "unknown"
+	}
+	return []byte(fmt.Sprintf("device::ro.product.name=adb-bridge;ro.product.model=%s;ro.product.device=%s;\x00",
+		serial, serial))
+}
+
+// Start begins processing packets.
+func (s *socket) Start() error {
 	defer s.End()
+
+	if s.handshakeTimeout > 0 {
+		_ = s.conn.SetReadDeadline(time.Now().Add(s.handshakeTimeout))
+	}
 
 	for {
 		packet, err := s.reader.ReadPacket()
@@ -103,8 +130,8 @@ func (s *Socket) Start() error {
 	}
 }
 
-// End closes the socket and all services
-func (s *Socket) End() {
+// End closes the socket and all services.
+func (s *socket) End() {
 	s.mu.Lock()
 	if s.ended {
 		s.mu.Unlock()
@@ -116,42 +143,54 @@ func (s *Socket) End() {
 	conn := s.conn
 	s.mu.Unlock()
 
-	// End services without holding the lock to avoid deadlock
-	// Service.End() calls socket.Write() which needs to check s.ended
+	// End services without holding the lock to avoid deadlock: service.End()
+	// calls socket.Write() which needs to check s.ended.
 	services.End()
-	conn.Close()
+	_ = conn.Close()
 }
 
-// Write writes data to the socket
-func (s *Socket) Write(data []byte) error {
+// Write writes data to the socket.
+func (s *socket) Write(data []byte) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
 	s.mu.Lock()
-	if s.ended {
-		s.mu.Unlock()
-		return fmt.Errorf("socket ended")
-	}
+	ended := s.ended
+	writeTimeout := s.writeTimeout
 	s.mu.Unlock()
 
-	_, err := s.conn.Write(data)
-	return err
+	if ended {
+		return errSocketEnded
+	}
+
+	if writeTimeout > 0 {
+		_ = s.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	}
+
+	if _, err := s.conn.Write(data); err != nil {
+		// A failed or partial write corrupts the ADB stream; drop the
+		// connection so the reader unblocks instead of continuing on a
+		// half-written stream.
+		_ = s.conn.Close()
+		return err
+	}
+	return nil
 }
 
-// MaxPayload returns the maximum payload size
-func (s *Socket) MaxPayload() uint32 {
+// MaxPayload returns the maximum payload size.
+func (s *socket) MaxPayload() uint32 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.maxPayload
 }
 
-func (s *Socket) handle(packet *Packet) error {
+func (s *socket) handle(packet *Packet) error {
 	s.mu.Lock()
-	if s.ended {
-		s.mu.Unlock()
+	ended := s.ended
+	s.mu.Unlock()
+	if ended {
 		return nil
 	}
-	s.mu.Unlock()
 
 	switch packet.Command {
 	case A_SYNC:
@@ -169,7 +208,7 @@ func (s *Socket) handle(packet *Packet) error {
 	}
 }
 
-func (s *Socket) handleSyncPacket(packet *Packet) error {
+func (s *socket) handleSyncPacket(_ *Packet) error {
 	slog.Debug("I:A_SYNC")
 	slog.Debug("O:A_SYNC")
 
@@ -180,20 +219,15 @@ func (s *Socket) handleSyncPacket(packet *Packet) error {
 	return s.Write(syncPacket)
 }
 
-func (s *Socket) handleConnectionPacket(packet *Packet) error {
+func (s *socket) handleConnectionPacket(packet *Packet) error {
 	slog.Debug("I:A_CNXN", "packet", packet.String())
 
-	_ = Swap32(packet.Arg0) // version
-
+	// The bridge always answers with its own version (1). On the wire
+	// Swap32(1) == 0x01000000 == A_VERSION_MIN, which every adb host accepts.
 	s.mu.Lock()
-	if packet.Arg1 < UINT16_MAX {
-		s.maxPayload = packet.Arg1
-	} else {
-		s.maxPayload = UINT16_MAX
-	}
+	s.maxPayload = min(packet.Arg1, UINT16_MAX)
 	s.mu.Unlock()
 
-	// Create challenge token
 	token := make([]byte, TOKEN_LENGTH)
 	if _, err := rand.Read(token); err != nil {
 		return err
@@ -209,19 +243,19 @@ func (s *Socket) handleConnectionPacket(packet *Packet) error {
 	return s.writeAuthToken(token)
 }
 
-func (s *Socket) handleAuthPacket(packet *Packet) error {
+func (s *socket) handleAuthPacket(packet *Packet) error {
 	slog.Debug("I:A_AUTH", "packet", packet.String())
 
 	switch packet.Arg0 {
 	case AUTH_SIGNATURE:
-		// Store first signature, ignore the rest
+		// Store the first signature, ignore the rest.
 		s.mu.Lock()
 		if s.signature == nil {
 			s.signature = packet.Data
 			slog.Debug("Received signature", "signature", base64.StdEncoding.EncodeToString(packet.Data))
 		}
 		signature := s.signature
-		token := s.token
+		token := append([]byte(nil), s.token...)
 		s.mu.Unlock()
 
 		if len(signature) == 0 {
@@ -251,14 +285,10 @@ func (s *Socket) handleAuthPacket(packet *Packet) error {
 	case AUTH_RSAPUBLICKEY:
 		s.mu.Lock()
 		signature := s.signature
-		token := s.token
+		token := append([]byte(nil), s.token...)
 		s.mu.Unlock()
 
-		if len(signature) == 0 {
-			return ErrAuthFailed
-		}
-
-		if len(packet.Data) < 2 {
+		if len(signature) == 0 || len(packet.Data) < 2 {
 			return ErrAuthFailed
 		}
 
@@ -274,7 +304,7 @@ func (s *Socket) handleAuthPacket(packet *Packet) error {
 			return ErrAuthFailed
 		}
 
-		// Call auth handler
+		// Call the auth handler, if configured.
 		if s.authHandler != nil {
 			if err := s.authHandler(packet.Data); err != nil {
 				slog.Debug("Connection rejected by auth handler", "error", err)
@@ -287,44 +317,49 @@ func (s *Socket) handleAuthPacket(packet *Packet) error {
 		s.knownKeys.add(publicKey)
 
 		return s.acceptConnection()
+
 	default:
 		return fmt.Errorf("unknown authentication method: %d", packet.Arg0)
 	}
 }
 
-func (s *Socket) writeAuthToken(token []byte) error {
+func (s *socket) writeAuthToken(token []byte) error {
 	return s.Write(Assemble(A_AUTH, AUTH_TOKEN, 0, token))
 }
 
 // acceptConnection marks the socket as authorized and sends CNXN.
-func (s *Socket) acceptConnection() error {
+func (s *socket) acceptConnection() error {
 	s.mu.Lock()
 	s.authorized = true
 	s.mu.Unlock()
-
 	return s.sendCNXN()
 }
 
-// CNXN means "connection"
-// When the client is authorized, send a CNXN packet
-func (s *Socket) sendCNXN() error {
+// sendCNXN sends the connection packet and marks the handshake as complete.
+func (s *socket) sendCNXN() error {
 	s.mu.Lock()
+	if s.handshakeDone {
+		s.mu.Unlock()
+		return nil
+	}
+	s.handshakeDone = true
 	version := s.version
 	maxPayload := s.maxPayload
+	deviceID := s.deviceID
 	s.mu.Unlock()
 
-	deviceID := s.getDeviceID()
+	// The handshake is over: an idle transport may legitimately stay open for
+	// hours, so stop enforcing the handshake deadline.
+	_ = s.conn.SetReadDeadline(time.Time{})
 
 	slog.Debug("O:A_CNXN")
-	cnxnPacket := Assemble(A_CNXN, Swap32(version), maxPayload, deviceID)
-	return s.Write(cnxnPacket)
+	return s.Write(Assemble(A_CNXN, Swap32(version), maxPayload, deviceID))
 }
 
-func (s *Socket) handleOpenPacket(packet *Packet) error {
+func (s *socket) handleOpenPacket(packet *Packet) error {
 	s.mu.Lock()
 	authorized := s.authorized
 	s.mu.Unlock()
-
 	if !authorized {
 		return ErrUnauthorized
 	}
@@ -332,70 +367,67 @@ func (s *Socket) handleOpenPacket(packet *Packet) error {
 	remoteID := packet.Arg0
 
 	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		return nil
+	}
 	localID := s.remoteID.Next()
 	s.mu.Unlock()
 
 	if len(packet.Data) < 2 {
-		return fmt.Errorf("empty service name")
+		return errors.New("empty service name")
 	}
 
 	serviceName := packet.Data[:len(packet.Data)-1] // Remove null terminator
 	slog.Info("Calling service", "name", string(serviceName))
 
-	service := NewService(s.device, localID, remoteID, s)
-
-	if err := s.services.Insert(localID, service); err != nil {
+	svc := newService(s.device, localID, remoteID, s)
+	if err := s.services.Insert(localID, svc); err != nil {
 		return err
 	}
 
 	slog.Debug("Services active", "count", s.services.Count())
 
-	// Handle in goroutine
 	go func() {
+		var handleErr error
+
 		defer func() {
 			s.services.Remove(localID)
 			slog.Debug("Services active", "count", s.services.Count())
-			service.End()
+			svc.End()
+
+			// The source device cannot be reached anymore. Keeping this
+			// connection alive would leave the remote adb server stuck with a
+			// transport that answers nothing (and `adb connect` refuses to
+			// recreate it). Tear the connection down so it can reconnect.
+			if errors.Is(handleErr, ErrDeviceUnavailable) {
+				slog.Warn("Source device unavailable, closing connection", "error", handleErr)
+				s.End()
+			}
 		}()
 
-		if err := service.Handle(packet); err != nil {
-			slog.Error("Service error", "error", err)
+		handleErr = svc.Handle(packet)
+		if handleErr != nil {
+			slog.Error("Service error", "error", handleErr)
 		}
 	}()
 
 	return nil
 }
 
-func (s *Socket) forwardServicePacket(packet *Packet) error {
+func (s *socket) forwardServicePacket(packet *Packet) error {
 	s.mu.Lock()
 	authorized := s.authorized
 	s.mu.Unlock()
-
 	if !authorized {
 		return ErrUnauthorized
 	}
 
-	localID := packet.Arg1
-
-	service := s.services.Get(localID)
-	if service != nil {
-		return service.Handle(packet)
+	svc := s.services.Get(packet.Arg1)
+	if svc != nil {
+		return svc.Handle(packet)
 	}
 
 	slog.Debug("Received packet for closed service")
 	return nil
-}
-
-func (s *Socket) getDeviceID() []byte {
-	// Create a simple device ID
-	// In production, you should get actual device properties
-	serial := "unknown"
-	if s.device != nil {
-		if got, err := s.device.Serial(); err == nil {
-			serial = got
-		}
-	}
-	deviceID := fmt.Sprintf("device::ro.product.name=adb-bridge;ro.product.model=%s;ro.product.device=%s;\x00",
-		serial, serial)
-	return []byte(deviceID)
 }

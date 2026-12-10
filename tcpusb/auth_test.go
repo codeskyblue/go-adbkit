@@ -105,7 +105,7 @@ func signTestToken(t *testing.T, key *rsa.PrivateKey, token []byte) []byte {
 // returns the first packet the socket wrote.
 func authSignatureResponse(handler AuthHandler, store *keyStore, token, signature []byte) (*Packet, bool, error) {
 	conn := &bufferConn{}
-	socket := newSocket(nil, conn, handler, store)
+	socket := newSocket(nil, conn, handler, ServerOptions{}, nil, store)
 	socket.token = token
 
 	if err := socket.handleAuthPacket(&Packet{Command: A_AUTH, Arg0: AUTH_SIGNATURE, Data: signature}); err != nil {
@@ -119,7 +119,7 @@ func authSignatureResponse(handler AuthHandler, store *keyStore, token, signatur
 // authPublicKeyResponse feeds an AUTH_RSAPUBLICKEY packet to a new socket.
 func authPublicKeyResponse(handler AuthHandler, store *keyStore, token, signature []byte, encoded string) (bool, error) {
 	conn := &bufferConn{}
-	socket := newSocket(nil, conn, handler, store)
+	socket := newSocket(nil, conn, handler, ServerOptions{}, nil, store)
 	socket.token = token
 	socket.signature = signature
 

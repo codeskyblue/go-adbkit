@@ -1,3 +1,5 @@
+// Package tcpusb provides a USB-over-TCP bridge that exposes an ADB device
+// from a local adb server to remote clients using `adb connect`.
 package tcpusb
 
 import (
@@ -121,7 +123,7 @@ func (b *Bridge) newServer() (*Server, error) {
 		Port: b.Config.ADBPort,
 	})
 	device := client.Device(adb.DeviceWithSerial(b.Serial))
-	server := NewServer(device, b.Config.AuthHandler)
+	server := NewServerWithOptions(device, b.Config.AuthHandler, ServerOptions{Serial: b.Serial})
 
 	if err := server.SetKnownPublicKeys(b.knownPublicKeys()); err != nil {
 		return nil, fmt.Errorf("configure known public keys: %w", err)
