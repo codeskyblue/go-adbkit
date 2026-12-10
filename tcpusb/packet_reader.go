@@ -13,18 +13,18 @@ const packetHeaderSize = 24
 // never exceed 1 MiB, and bounding it avoids huge allocations from bad input.
 const maxPacketDataSize = 1 << 20
 
-// packetReader reads ADB packets from a stream.
-type packetReader struct {
+// PacketReader reads ADB packets from a stream.
+type PacketReader struct {
 	stream io.Reader
 }
 
-// newPacketReader creates a new packet reader.
-func newPacketReader(stream io.Reader) *packetReader {
-	return &packetReader{stream: stream}
+// NewPacketReader creates a new packet reader.
+func NewPacketReader(stream io.Reader) *PacketReader {
+	return &PacketReader{stream: stream}
 }
 
 // ReadPacket reads the next packet from the stream.
-func (pr *packetReader) ReadPacket() (*Packet, error) {
+func (pr *PacketReader) ReadPacket() (*Packet, error) {
 	var header [packetHeaderSize]byte
 	if _, err := io.ReadFull(pr.stream, header[:]); err != nil {
 		return nil, err

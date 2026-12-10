@@ -247,7 +247,7 @@ func waitAddr(t *testing.T, srv *Server) string {
 type rawClient struct {
 	t      *testing.T
 	conn   net.Conn
-	reader *packetReader
+	reader *PacketReader
 	nextID uint32
 }
 
@@ -263,7 +263,7 @@ func dialBridge(t *testing.T, addr string) *rawClient {
 	return &rawClient{
 		t:      t,
 		conn:   conn,
-		reader: newPacketReader(conn),
+		reader: NewPacketReader(conn),
 	}
 }
 

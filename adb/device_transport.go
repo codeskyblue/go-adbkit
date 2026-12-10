@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 )
 
 // Transport switches the connection to communicate directly with the device
@@ -19,29 +20,58 @@ func (d *Device) TransportContext(ctx context.Context) (*Transport, error) {
 		return nil, err
 	}
 
-	cmd := fmt.Sprintf("host:%s", d.descriptor.getTransportDescriptor())
-	status, err := sendADBCommand(conn, cmd)
+	// Bound the device-selection handshake (and every later read on this
+	// connection, including the 4-byte status after "shell:") by ctx.
+	stop, err := bindContext(ctx, conn)
 	if err != nil {
 		conn.Close()
 		return nil, err
 	}
+
+	cmd := fmt.Sprintf("host:%s", d.descriptor.getTransportDescriptor())
+	status, err := sendADBCommand(conn, cmd)
+	if err != nil {
+		stop()
+		conn.Close()
+		return nil, contextError(ctx, err)
+	}
 	if status != StatusOkay {
 		payload, _ := readLengthPrefixed(conn)
+		stop()
 		conn.Close()
 		return nil, fmt.Errorf("device selection failed: %s", string(payload))
 	}
 
-	return NewTransport(conn), nil
+	return newTransportWithContext(conn, stop), nil
 }
 
 // Transport wraps a net.Conn and provides ADB protocol-specific methods
 type Transport struct {
 	net.Conn
+
+	stopOnce sync.Once
+	stop     func() // stops the context watcher, nil when no context is bound
 }
 
 // NewTransport creates a new Transport from a net.Conn
 func NewTransport(conn net.Conn) *Transport {
 	return &Transport{Conn: conn}
+}
+
+// newTransportWithContext creates a Transport whose context watcher is stopped
+// on Close.
+func newTransportWithContext(conn net.Conn, stop func()) *Transport {
+	return &Transport{Conn: conn, stop: stop}
+}
+
+// Close stops watching the context bound to the connection and closes it.
+func (t *Transport) Close() error {
+	t.stopOnce.Do(func() {
+		if t.stop != nil {
+			t.stop()
+		}
+	})
+	return t.Conn.Close()
 }
 
 // Read implements io.Reader

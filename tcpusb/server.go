@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -45,6 +46,7 @@ type ServerOptions struct {
 type Server struct {
 	device      *adb.Device
 	authHandler AuthHandler
+	knownKeys   *keyStore
 	opts        ServerOptions
 	listener    net.Listener
 	connections map[*socket]struct{}
@@ -63,6 +65,7 @@ func NewServerWithOptions(device *adb.Device, authHandler AuthHandler, opts Serv
 	srv := &Server{
 		device:      device,
 		authHandler: authHandler,
+		knownKeys:   newKeyStore(),
 		opts:        opts,
 		connections: make(map[*socket]struct{}),
 	}
@@ -70,6 +73,37 @@ func NewServerWithOptions(device *adb.Device, authHandler AuthHandler, opts Serv
 		srv.SetSerial(opts.Serial)
 	}
 	return srv
+}
+
+// SetKnownPublicKeys replaces the set of pre-authorized public keys.
+//
+// Keys are in the same format as ~/.android/adbkey.pub. A signature made with
+// one of these keys is accepted without asking the client for its public key,
+// so adb does not report "failed to authenticate" on connect. Keys accepted
+// later through the auth handler are remembered for subsequent connections.
+func (srv *Server) SetKnownPublicKeys(keys []string) error {
+	store := newKeyStore()
+	index := 0
+	for _, raw := range keys {
+		// Accept whole files as well as individual keys; a file may contain
+		// one key per line.
+		for _, line := range strings.Split(raw, "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			key, err := ParsePublicKey(line)
+			if err != nil {
+				return fmt.Errorf("known public key %d: %w", index, err)
+			}
+			store.add(key)
+			index++
+		}
+	}
+
+	srv.mu.Lock()
+	srv.knownKeys = store
+	srv.mu.Unlock()
+	return nil
 }
 
 // SetSerial sets the source device serial used in the CNXN banner. Setting it
@@ -151,7 +185,7 @@ func (srv *Server) handleConn(conn net.Conn) {
 		_ = conn.Close()
 		return
 	}
-	sock := newSocket(srv.device, conn, srv.authHandler, srv.opts, srv.deviceID)
+	sock := newSocket(srv.device, conn, srv.authHandler, srv.opts, srv.deviceID, srv.knownKeys)
 	srv.connections[sock] = struct{}{}
 	srv.mu.Unlock()
 

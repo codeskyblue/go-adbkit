@@ -26,7 +26,13 @@ const (
 
 var errSocketEnded = errors.New("socket ended")
 
-// AuthHandler is called when a device attempts to authenticate.
+// AuthHandler is called when a client presents a public key that is not
+// already known. Returning nil accepts the key; the key is then remembered so
+// later connections can authenticate by signature without calling the handler.
+//
+// A nil AuthHandler means the bridge accepts every key: unknown signatures are
+// accepted directly and the public-key exchange is skipped. Set a handler to
+// actually authorize clients.
 type AuthHandler func(publicKey []byte) error
 
 // socket represents a connection from an ADB client.
@@ -34,12 +40,12 @@ type socket struct {
 	device           *adb.Device
 	conn             net.Conn
 	authHandler      AuthHandler
-	reader           *packetReader
+	knownKeys        *keyStore
+	reader           *PacketReader
 	version          uint32
 	maxPayload       uint32
 	authorized       bool
 	handshakeDone    bool
-	requireKeyAuth   bool
 	deviceID         []byte
 	handshakeTimeout time.Duration
 	writeTimeout     time.Duration
@@ -47,21 +53,14 @@ type socket struct {
 	remoteID         *rollingCounter
 	services         *serviceMap
 	token            []byte
+	signature        []byte
 	ended            bool
 	mu               sync.Mutex
 	writeMu          sync.Mutex
 }
 
-// newSocket creates a socket from a client connection. A nil handler means
-// "trust every host key": accepting the first signature lets `adb connect`
-// complete without the unauthorized detour, just like a device whose key is
-// already in adb_keys.
-func newSocket(device *adb.Device, conn net.Conn, authHandler AuthHandler, opts ServerOptions, deviceID []byte) *socket {
-	requireKeyAuth := authHandler != nil
-	if authHandler == nil {
-		authHandler = func([]byte) error { return nil }
-	}
-
+// newSocket creates a socket from a client connection.
+func newSocket(device *adb.Device, conn net.Conn, authHandler AuthHandler, opts ServerOptions, deviceID []byte, knownKeys *keyStore) *socket {
 	if opts.HandshakeTimeout <= 0 {
 		opts.HandshakeTimeout = DefaultHandshakeTimeout
 	}
@@ -79,8 +78,8 @@ func newSocket(device *adb.Device, conn net.Conn, authHandler AuthHandler, opts 
 		device:           device,
 		conn:             conn,
 		authHandler:      authHandler,
-		requireKeyAuth:   requireKeyAuth,
-		reader:           newPacketReader(conn),
+		knownKeys:        knownKeys,
+		reader:           NewPacketReader(conn),
 		version:          1,
 		maxPayload:       4096,
 		deviceID:         deviceID,
@@ -241,7 +240,7 @@ func (s *socket) handleConnectionPacket(packet *Packet) error {
 	slog.Debug("Created challenge", "token", base64.StdEncoding.EncodeToString(token))
 	slog.Debug("O:A_AUTH")
 
-	return s.Write(Assemble(A_AUTH, AUTH_TOKEN, 0, token))
+	return s.writeAuthToken(token)
 }
 
 func (s *socket) handleAuthPacket(packet *Packet) error {
@@ -249,44 +248,91 @@ func (s *socket) handleAuthPacket(packet *Packet) error {
 
 	switch packet.Arg0 {
 	case AUTH_SIGNATURE:
-		slog.Debug("Received signature", "signature", base64.StdEncoding.EncodeToString(packet.Data))
-
+		// Store the first signature, ignore the rest.
 		s.mu.Lock()
-		requireKeyAuth := s.requireKeyAuth
+		if s.signature == nil {
+			s.signature = packet.Data
+			slog.Debug("Received signature", "signature", base64.StdEncoding.EncodeToString(packet.Data))
+		}
+		signature := s.signature
 		token := append([]byte(nil), s.token...)
 		s.mu.Unlock()
 
-		if !requireKeyAuth {
-			// No key handler configured: trust the signature and connect
-			// immediately. This mirrors a device that already knows the host
-			// key, and avoids the client's "failed to authenticate" message.
-			return s.authorize()
+		if len(signature) == 0 {
+			return ErrAuthFailed
 		}
 
-		// A key handler needs the public key, which the host only sends after
-		// its signature is rejected. Challenge again; the host will fall back
-		// to sending its public key.
+		// Accept the signature immediately when it was made with a key we
+		// already know. Otherwise adb treats this second AUTH_TOKEN as a failed
+		// authentication and reports "failed to authenticate" even though it
+		// connects after falling back to sending its public key.
+		if s.knownKeys.verify(token, signature) {
+			slog.Debug("Signature verified with a known public key")
+			return s.acceptConnection()
+		}
+
+		// With no AuthHandler every key is accepted anyway. Accept the
+		// unverified signature directly so even the first connection reports
+		// success instead of going through the public-key fallback.
+		if s.authHandler == nil {
+			slog.Debug("No AuthHandler configured; accepting signature without verification")
+			return s.acceptConnection()
+		}
+
 		slog.Debug("O:A_AUTH")
-		return s.Write(Assemble(A_AUTH, AUTH_TOKEN, 0, token))
+		return s.writeAuthToken(token)
 
 	case AUTH_RSAPUBLICKEY:
-		if len(packet.Data) < 2 {
+		s.mu.Lock()
+		signature := s.signature
+		token := append([]byte(nil), s.token...)
+		s.mu.Unlock()
+
+		if len(signature) == 0 || len(packet.Data) < 2 {
 			return ErrAuthFailed
 		}
 
 		slog.Debug("Received RSA public key")
 
-		// Some hosts send the public key without a preceding signature (for
-		// example when they have no usable private key). Accept that order.
-		if err := s.authHandler(packet.Data); err != nil {
+		publicKey, err := ParsePublicKey(string(packet.Data))
+		if err != nil {
+			slog.Debug("Unable to parse RSA public key", "error", err)
+			return ErrAuthFailed
+		}
+		if !publicKey.Verify(token, signature) {
+			slog.Debug("Signature mismatch")
 			return ErrAuthFailed
 		}
 
-		return s.authorize()
+		// Call the auth handler, if configured.
+		if s.authHandler != nil {
+			if err := s.authHandler(packet.Data); err != nil {
+				slog.Debug("Connection rejected by auth handler", "error", err)
+				return ErrAuthFailed
+			}
+		}
+
+		// Remember the key so later connections from the same client are
+		// authenticated by signature without the round trip.
+		s.knownKeys.add(publicKey)
+
+		return s.acceptConnection()
 
 	default:
 		return fmt.Errorf("unknown authentication method: %d", packet.Arg0)
 	}
+}
+
+func (s *socket) writeAuthToken(token []byte) error {
+	return s.Write(Assemble(A_AUTH, AUTH_TOKEN, 0, token))
+}
+
+// acceptConnection marks the socket as authorized and sends CNXN.
+func (s *socket) acceptConnection() error {
+	s.mu.Lock()
+	s.authorized = true
+	s.mu.Unlock()
+	return s.sendCNXN()
 }
 
 // sendCNXN sends the connection packet and marks the handshake as complete.
@@ -308,14 +354,6 @@ func (s *socket) sendCNXN() error {
 
 	slog.Debug("O:A_CNXN")
 	return s.Write(Assemble(A_CNXN, Swap32(version), maxPayload, deviceID))
-}
-
-// authorize marks the connection as authorized and sends the CNXN packet.
-func (s *socket) authorize() error {
-	s.mu.Lock()
-	s.authorized = true
-	s.mu.Unlock()
-	return s.sendCNXN()
 }
 
 func (s *socket) handleOpenPacket(packet *Packet) error {

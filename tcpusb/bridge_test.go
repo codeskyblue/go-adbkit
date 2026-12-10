@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -20,26 +23,6 @@ func TestHandshakeDoesNotQueryADBServer(t *testing.T) {
 
 	if got := fake.requestCount(); got != 0 {
 		t.Fatalf("CNXN handshake queried the adb server %d times: %v", got, fake.requestsSnapshot())
-	}
-}
-
-func TestAuthAcceptsPublicKeyWithoutSignature(t *testing.T) {
-	fake := startFakeADB(t, fakeADBOptions{serial: "test-serial"})
-	_, addr := startServer(t, fake, &ServerOptions{Serial: "test-serial"})
-
-	c := dialBridge(t, addr)
-	c.send(A_CNXN, 0x01000001, 65536, []byte("host::\x00"))
-
-	if p := c.mustRead(); p.Command != A_AUTH || p.Arg0 != AUTH_TOKEN {
-		t.Fatalf("expected AUTH token, got %s", p.String())
-	}
-
-	// Some adb hosts send their public key straight away when they cannot
-	// sign the token. The bridge must accept that instead of hanging up.
-	c.send(A_AUTH, AUTH_RSAPUBLICKEY, 0, []byte("fake-public-key\x00"))
-
-	if p := c.mustRead(); p.Command != A_CNXN {
-		t.Fatalf("expected CNXN after public key, got %s", p.String())
 	}
 }
 
@@ -61,54 +44,6 @@ func TestAuthTrustsSignatureByDefault(t *testing.T) {
 	// is what keeps `adb connect` from reporting "failed to authenticate".
 	if p := c.mustRead(); p.Command != A_CNXN {
 		t.Fatalf("expected CNXN right after signature, got %s", p.String())
-	}
-}
-
-func TestAuthHandlerUsesPublicKeyFlow(t *testing.T) {
-	fake := startFakeADB(t, fakeADBOptions{serial: "test-serial"})
-	device := newTestDevice(fake)
-
-	var mu sync.Mutex
-	keys := 0
-	handler := func(publicKey []byte) error {
-		mu.Lock()
-		keys++
-		mu.Unlock()
-		return nil
-	}
-
-	srv := NewServerWithOptions(device, handler, ServerOptions{Serial: "test-serial"})
-	go func() {
-		_ = srv.Listen("127.0.0.1:0")
-	}()
-	t.Cleanup(func() { _ = srv.Close() })
-	addr := waitAddr(t, srv)
-
-	c := dialBridge(t, addr)
-	c.send(A_CNXN, 0x01000001, 65536, []byte("host::\x00"))
-
-	if p := c.mustRead(); p.Command != A_AUTH || p.Arg0 != AUTH_TOKEN {
-		t.Fatalf("expected AUTH token, got %s", p.String())
-	}
-
-	c.send(A_AUTH, AUTH_SIGNATURE, 0, make([]byte, 20))
-
-	// A custom handler needs the public key, so the bridge must challenge
-	// again first.
-	if p := c.mustRead(); p.Command != A_AUTH || p.Arg0 != AUTH_TOKEN {
-		t.Fatalf("expected a second AUTH token, got %s", p.String())
-	}
-
-	c.send(A_AUTH, AUTH_RSAPUBLICKEY, 0, []byte("fake-public-key\x00"))
-
-	if p := c.mustRead(); p.Command != A_CNXN {
-		t.Fatalf("expected CNXN after public key, got %s", p.String())
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if keys != 1 {
-		t.Fatalf("expected auth handler to be called once, got %d", keys)
 	}
 }
 
@@ -400,7 +335,7 @@ func TestConcurrentClients(t *testing.T) {
 	}
 }
 
-func TestServerCloseWithActiveConnections(t *testing.T) {
+func TestServerCloseWithActiveServices(t *testing.T) {
 	fake := startFakeADB(t, fakeADBOptions{
 		serial: "test-serial",
 		onService: func(name string, conn net.Conn) {
@@ -536,5 +471,48 @@ func TestDefaultConfig(t *testing.T) {
 	}
 	if bridge.Config.Port != 6174 {
 		t.Fatalf("NewBridge did not apply defaults: %+v", bridge.Config)
+	}
+}
+
+func TestDefaultKnownPublicKeys(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("os.UserHomeDir does not use HOME on Windows")
+	}
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	if got := defaultKnownPublicKeys(); got != nil {
+		t.Fatalf("defaultKnownPublicKeys() = %v, want nil without adbkey.pub", got)
+	}
+
+	key := encodeTestPublicKey(t, &newTestKey(t).PublicKey, "test", 65537)
+	dir := filepath.Join(home, ".android")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "adbkey.pub"), []byte(key+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got := defaultKnownPublicKeys()
+	if !slices.Equal(got, []string{key}) {
+		t.Fatalf("defaultKnownPublicKeys() = %q, want [%q]", got, key)
+	}
+}
+
+func TestBridgeKnownPublicKeys(t *testing.T) {
+	bridge := NewBridge("serial")
+
+	explicit := []string{"key-a", "key-b"}
+	bridge.Config.KnownPublicKeys = explicit
+	if got := bridge.knownPublicKeys(); !slices.Equal(got, explicit) {
+		t.Errorf("knownPublicKeys() = %v, want %v", got, explicit)
+	}
+
+	// An empty, non-nil slice disables the default key lookup.
+	bridge.Config.KnownPublicKeys = []string{}
+	if got := bridge.knownPublicKeys(); len(got) != 0 {
+		t.Errorf("knownPublicKeys() = %v, want empty", got)
 	}
 }

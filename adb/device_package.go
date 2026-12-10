@@ -1,10 +1,12 @@
 package adb
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+	"time"
 )
 
 // GetPackages gets the list of packages installed on the device
@@ -41,40 +43,104 @@ func (d *Device) ClearPackageData(pkg string) (bool, error) {
 	return true, nil
 }
 
-// Install installs an APK file to the device
+// InstallProgress reports how much of the package has been streamed to the
+// device. Total is the package size in bytes.
+type InstallProgress struct {
+	Sent  int64
+	Total int64
+}
+
+// InstallProgressFunc receives throttled install progress updates. The final
+// update always has Sent == Total, even when the device later rejects the
+// package.
+type InstallProgressFunc func(InstallProgress)
+
+// installProgressInterval throttles progress callbacks so a fast copy does not
+// emit an update per read.
+const installProgressInterval = 100 * time.Millisecond
+
+// Install installs an APK file to the device.
 func (d *Device) Install(apkPath string) (bool, error) {
+	return d.InstallWithProgress(apkPath, nil)
+}
+
+// InstallWithProgress installs an APK file and reports how many package bytes
+// have been streamed to the device. Reaching Total only means the transfer
+// finished; the package manager still verifies and commits the install, and a
+// rejected package is reported through the returned error.
+func (d *Device) InstallWithProgress(apkPath string, onProgress InstallProgressFunc) (bool, error) {
 	// Check if abb_exec feature is available
 	hasAbbExec, err := d.hasAbbExecFeature()
 	if err != nil {
 		// If we can't check features, try traditional method
-		return d.installUsingPush(apkPath)
+		return d.installUsingPush(apkPath, onProgress)
 	}
 
 	if hasAbbExec {
 		// Use modern abb_exec method (faster, no intermediate file)
-		return d.installUsingAbbExec(apkPath)
+		return d.installUsingAbbExec(apkPath, onProgress)
 	}
 
 	// Fall back to traditional push + install method
-	return d.installUsingPush(apkPath)
+	return d.installUsingPush(apkPath, onProgress)
+}
+
+// progressReader reports read progress while a package streams to the device.
+type progressReader struct {
+	r        io.Reader
+	total    int64
+	sent     int64
+	lastSent int64
+	lastAt   time.Time
+	report   InstallProgressFunc
+}
+
+func newProgressReader(r io.Reader, total int64, report InstallProgressFunc) *progressReader {
+	p := &progressReader{r: r, total: total, lastAt: time.Now(), report: report}
+	p.reportProgress(true)
+	return p
+}
+
+func (p *progressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	p.sent += int64(n)
+	if err == io.EOF {
+		p.reportProgress(true)
+	} else {
+		p.reportProgress(false)
+	}
+	return n, err
+}
+
+func (p *progressReader) reportProgress(force bool) {
+	if p.report == nil {
+		return
+	}
+	if !force {
+		if p.sent == p.lastSent || time.Since(p.lastAt) < installProgressInterval {
+			return
+		}
+	}
+	p.lastSent = p.sent
+	p.lastAt = time.Now()
+	p.report(InstallProgress{Sent: p.sent, Total: p.total})
 }
 
 // hasAbbExecFeature checks if the device supports abb_exec feature
 func (d *Device) hasAbbExecFeature() (bool, error) {
-	features, err := d.client.Features()
-	if err != nil {
-		return false, err
-	}
-	for _, f := range features {
-		if f == "abb_exec" {
-			return true, nil
-		}
-	}
-	return false, nil
+	return d.HasFeature("abb_exec")
+}
+
+// abbExecInstallCommand builds the abb_exec service name for a streaming
+// install. abb_exec separates its arguments with NUL bytes (ABB_ARG_DELIMETER
+// in adb), not spaces; space-separated arguments make adbd look for a service
+// that does not exist.
+func abbExecInstallCommand(size int64) string {
+	return fmt.Sprintf("abb_exec:package\x00install\x00-r\x00-S\x00%d", size)
 }
 
 // installUsingAbbExec installs APK using the abb_exec feature (streaming install)
-func (d *Device) installUsingAbbExec(apkPath string) (bool, error) {
+func (d *Device) installUsingAbbExec(apkPath string, onProgress InstallProgressFunc) (bool, error) {
 	// Open the local APK file
 	file, err := os.Open(apkPath)
 	if err != nil {
@@ -88,9 +154,7 @@ func (d *Device) installUsingAbbExec(apkPath string) (bool, error) {
 		return false, err
 	}
 
-	// Build abb_exec command
-	// Format: abb_exec:package install -S <size>
-	cmd := fmt.Sprintf("abb_exec:package install -S %d", fileInfo.Size())
+	cmd := abbExecInstallCommand(fileInfo.Size())
 
 	// Create transport and send command
 	transport, err := d.Transport()
@@ -105,7 +169,7 @@ func (d *Device) installUsingAbbExec(apkPath string) (bool, error) {
 
 	// Check if command was accepted
 	reply := make([]byte, 4)
-	if _, err := transport.Read(reply); err != nil {
+	if _, err := io.ReadFull(transport, reply); err != nil {
 		return false, err
 	}
 
@@ -115,7 +179,8 @@ func (d *Device) installUsingAbbExec(apkPath string) (bool, error) {
 	}
 
 	// Stream the APK content
-	_, err = io.Copy(transport, file)
+	reader := newProgressReader(file, fileInfo.Size(), onProgress)
+	_, err = io.Copy(transport, reader)
 	if err != nil {
 		return false, err
 	}
@@ -126,12 +191,26 @@ func (d *Device) installUsingAbbExec(apkPath string) (bool, error) {
 		return false, err
 	}
 
-	output := string(data)
-	return strings.Contains(output, "Success"), nil
+	return pmResult("adb install", string(data))
+}
+
+// pmResult interprets the output of a package manager command. A rejected
+// install still exits with status 0, so the device's "Failure [...]" line is
+// the only place the reason lives; returning it verbatim as the error lets
+// callers show why the package was refused without duplicating the wording.
+func pmResult(operation, output string) (bool, error) {
+	trimmed := strings.TrimSpace(output)
+	if strings.Contains(trimmed, "Success") {
+		return true, nil
+	}
+	if trimmed == "" {
+		return false, fmt.Errorf("%s failed: no output from device", operation)
+	}
+	return false, errors.New(trimmed)
 }
 
 // installUsingPush installs APK using traditional push + pm install method
-func (d *Device) installUsingPush(apkPath string) (bool, error) {
+func (d *Device) installUsingPush(apkPath string, onProgress InstallProgressFunc) (bool, error) {
 	// Open the local APK file
 	file, err := os.Open(apkPath)
 	if err != nil {
@@ -139,9 +218,15 @@ func (d *Device) installUsingPush(apkPath string) (bool, error) {
 	}
 	defer file.Close()
 
+	fileInfo, err := file.Stat()
+	if err != nil {
+		return false, err
+	}
+
 	// Push to temporary location on device
 	tempPath := "/data/local/tmp/install.apk"
-	err = d.Push(file, tempPath, 0644)
+	reader := newProgressReader(file, fileInfo.Size(), onProgress)
+	err = d.Push(reader, tempPath, 0644)
 	if err != nil {
 		return false, err
 	}
@@ -155,7 +240,7 @@ func (d *Device) installUsingPush(apkPath string) (bool, error) {
 	// Clean up
 	d.RunCommand(fmt.Sprintf("rm -f %s", tempPath))
 
-	return strings.Contains(output, "Success"), nil
+	return pmResult("adb install", output)
 }
 
 // InstallRemote installs an APK that's already on the device
@@ -167,7 +252,7 @@ func (d *Device) InstallRemote(apkPath string) (bool, error) {
 	}
 	output := strings.TrimSpace(string(data))
 	d.Shell(fmt.Sprintf("rm -f %s", apkPath))
-	return strings.Contains(output, "Success"), nil
+	return pmResult("adb install", output)
 }
 
 // Uninstall uninstalls a package from the device
@@ -177,7 +262,7 @@ func (d *Device) Uninstall(pkg string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return strings.Contains(string(data), "Success"), nil
+	return pmResult("adb uninstall", string(data))
 }
 
 // IsInstalled checks if a package is installed

@@ -59,7 +59,7 @@ func (d *Device) OpenSocketContext(ctx context.Context, addr string) (net.Conn, 
 
 	if err := transport.ExecuteSimpleCommand(addr); err != nil {
 		transport.Close()
-		return nil, err
+		return nil, contextError(ctx, err)
 	}
 
 	return transport, nil
