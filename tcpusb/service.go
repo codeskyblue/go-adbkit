@@ -1,81 +1,74 @@
 package tcpusb
 
 import (
-	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"sync"
-	"time"
 
 	"github.com/codeskyblue/go-adbkit/adb"
 )
 
-// Service handles a single ADB service connection
-type Service struct {
+// service handles a single ADB service connection.
+type service struct {
 	device    *adb.Device
 	localID   uint32
 	remoteID  uint32
-	socket    *Socket
+	socket    *socket
 	transport net.Conn
 	opened    bool
 	ended     bool
 	needAck   bool
 	mu        sync.Mutex
-	endCh     chan struct{}
-	doneCh    chan struct{} // Signal when service is completely done
+	ackCond   *sync.Cond
 }
 
-// NewService creates a new service instance
-func NewService(device *adb.Device, localID, remoteID uint32, socket *Socket) *Service {
-	return &Service{
+// newService creates a new service instance.
+func newService(device *adb.Device, localID, remoteID uint32, sock *socket) *service {
+	s := &service{
 		device:   device,
 		localID:  localID,
 		remoteID: remoteID,
-		socket:   socket,
-		opened:   false,
-		ended:    false,
-		needAck:  false,
-		endCh:    make(chan struct{}),
-		doneCh:   make(chan struct{}),
+		socket:   sock,
 	}
+	s.ackCond = sync.NewCond(&s.mu)
+	return s
 }
 
-// Wait waits for the service to completely finish
-func (s *Service) Wait() {
-	<-s.doneCh
-}
-
-// End closes the service
-func (s *Service) End() {
+// End closes the service.
+func (s *service) End() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if s.ended {
+		s.mu.Unlock()
 		return
 	}
 
-	if s.transport != nil {
-		s.transport.Close()
-	}
+	s.ended = true
+	transport := s.transport
+	s.transport = nil
 
 	localID := s.localID
 	if !s.opened {
 		localID = 0 // Zero can only mean a failed open
 	}
 
-	// Send close packet
-	packet := Assemble(A_CLSE, localID, s.remoteID, nil)
-	s.socket.Write(packet)
+	// Unblock forwardFromDevice waiting for an ACK.
+	s.ackCond.Broadcast()
+	s.mu.Unlock()
 
-	s.transport = nil
-	s.ended = true
-	close(s.endCh)
+	if transport != nil {
+		_ = transport.Close()
+	}
+
+	// Send close packet outside the lock: a stalled peer must not keep the
+	// service mutex (and the shutdown path) blocked forever.
+	_ = s.socket.Write(Assemble(A_CLSE, localID, s.remoteID, nil))
 }
 
-// Handle processes a packet for this service
-func (s *Service) Handle(packet *Packet) error {
+// Handle processes a packet for this service.
+func (s *service) Handle(packet *Packet) error {
 	switch packet.Command {
 	case A_OPEN:
 		return s.handleOpenPacket(packet)
@@ -90,145 +83,155 @@ func (s *Service) Handle(packet *Packet) error {
 	}
 }
 
-func (s *Service) handleOpenPacket(packet *Packet) error {
+func (s *service) handleOpenPacket(packet *Packet) error {
 	slog.Debug("I:A_OPEN", "packet", packet.String())
 
-	// Get transport connection
 	transport, err := s.device.Transport()
 	if err != nil {
-		return err
+		// The local adb server could not select the source transport. The
+		// device is gone (or the server is down); this is not a per-service
+		// failure, the whole bridge connection is unusable.
+		return fmt.Errorf("%w: %w", ErrDeviceUnavailable, err)
 	}
 
 	s.mu.Lock()
 	if s.ended {
 		s.mu.Unlock()
-		transport.Close()
+		_ = transport.Close()
 		return ErrLateTransport
 	}
 	s.transport = transport
 	s.mu.Unlock()
 
-	// Send service name to device (discard null byte at end)
+	// Send service name to device (discard null byte at end).
 	serviceName := packet.Data[:len(packet.Data)-1]
-	if _, err := s.transport.Write(encodeData(serviceName)); err != nil {
+	if _, err := transport.Write(encodeData(serviceName)); err != nil {
 		return err
 	}
 
-	// Read OKAY or FAIL response
+	// Read OKAY or FAIL response.
 	reply := make([]byte, 4)
-	if _, err := io.ReadFull(s.transport, reply); err != nil {
+	if _, err := io.ReadFull(transport, reply); err != nil {
 		return err
 	}
 
-	if string(reply) == "OKAY" {
+	switch string(reply) {
+	case "OKAY":
 		slog.Debug("O:A_OKAY")
-		okayPacket := Assemble(A_OKAY, s.localID, s.remoteID, nil)
-		s.socket.Write(okayPacket)
+
+		// Mark the service as opened before the OKAY reaches the client: a
+		// client may close the service as soon as it receives OKAY, and a
+		// close racing with this write must not be treated as a failed open
+		// (which would report local id 0).
+		s.mu.Lock()
 		s.opened = true
+		s.mu.Unlock()
 
-		// Start forwarding data from device in background
-		go s.forwardFromDevice()
+		if err := s.socket.Write(Assemble(A_OKAY, s.localID, s.remoteID, nil)); err != nil {
+			return err
+		}
 
-		// Wait for the service to complete
-		s.Wait()
+		// Forward device output until the service ends.
+		s.forwardFromDevice()
 		return nil
-	} else if string(reply) == "FAIL" {
-		// Read error message
-		lenBuf := make([]byte, 4)
-		io.ReadFull(s.transport, lenBuf)
-		// Handle error...
-		return fmt.Errorf("device returned FAIL")
+	case "FAIL":
+		// Read the (unused) error message, then report the failure.
+		_, _ = io.ReadFull(transport, make([]byte, 4))
+		return errors.New("device returned FAIL")
+	default:
+		return nil
 	}
-
-	return nil
 }
 
-func (s *Service) handleOkayPacket(packet *Packet) error {
+func (s *service) handleOkayPacket(packet *Packet) error {
 	slog.Debug("I:A_OKAY", "packet", packet.String())
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.ended {
+	if s.ended || s.transport == nil {
 		return nil
 	}
 
-	if s.transport == nil {
-		return ErrPrematurePacket
+	if s.needAck {
+		s.needAck = false
+		s.ackCond.Signal()
 	}
-
-	s.needAck = false
-	// Don't call tryPush here - let forwardFromDevice handle it
 
 	return nil
 }
 
-func (s *Service) handleWritePacket(packet *Packet) error {
+func (s *service) handleWritePacket(packet *Packet) error {
 	slog.Debug("I:A_WRTE", "packet", packet.String())
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if s.ended {
+		s.mu.Unlock()
+		return nil
+	}
+	transport := s.transport
+	s.mu.Unlock()
+
+	if transport == nil {
+		// The service is still opening or already gone; a stray WRTE must not
+		// tear down the whole device connection.
 		return nil
 	}
 
-	if s.transport == nil {
-		return ErrPrematurePacket
-	}
-
 	if len(packet.Data) > 0 {
-		if _, err := s.transport.Write(packet.Data); err != nil {
-			return err
+		if _, err := transport.Write(packet.Data); err != nil {
+			// A service-level write failure only closes this service; the
+			// device connection may still be usable for other services.
+			slog.Debug("Device write failed", "error", err)
+			s.End()
+			return nil
 		}
 	}
 
 	slog.Debug("O:A_OKAY")
-	okayPacket := Assemble(A_OKAY, s.localID, s.remoteID, nil)
-	s.socket.Write(okayPacket)
-
-	return nil
+	return s.socket.Write(Assemble(A_OKAY, s.localID, s.remoteID, nil))
 }
 
-func (s *Service) handleClosePacket(packet *Packet) error {
+func (s *service) handleClosePacket(packet *Packet) error {
 	slog.Debug("I:A_CLSE", "packet", packet.String())
 
-	if s.transport == nil {
-		return ErrPrematurePacket
+	s.mu.Lock()
+	ended := s.ended
+	s.mu.Unlock()
+
+	if ended {
+		return nil
 	}
 
+	// End is safe even while the open is still in flight: handleOpenPacket
+	// notices s.ended after Transport() returns and closes the transport.
 	s.End()
 	return nil
 }
 
-func (s *Service) forwardFromDevice() {
-	defer func() {
-		s.End()
-		close(s.doneCh) // Signal that we're completely done
-	}()
+func (s *service) forwardFromDevice() {
+	defer s.End()
 
 	buffer := make([]byte, 65536)
 	for {
 		s.mu.Lock()
+		// Flow control: wait for the client to acknowledge the previous WRTE
+		// instead of polling.
+		for s.needAck && !s.ended {
+			s.ackCond.Wait()
+		}
 		if s.ended || s.transport == nil {
 			s.mu.Unlock()
 			return
 		}
 
-		if s.needAck {
-			s.mu.Unlock()
-			// Wait a bit before checking again to avoid busy loop
-			select {
-			case <-s.endCh:
-				return
-			case <-time.After(10 * time.Millisecond):
-				continue
-			}
-		}
-
 		maxPayload := s.socket.MaxPayload()
 		if maxPayload > uint32(len(buffer)) {
 			maxPayload = uint32(len(buffer))
+		}
+		if maxPayload == 0 {
+			s.mu.Unlock()
+			return
 		}
 
 		transport := s.transport
@@ -236,55 +239,36 @@ func (s *Service) forwardFromDevice() {
 
 		n, err := transport.Read(buffer[:maxPayload])
 		if err != nil {
-			if err != io.EOF {
+			if !errors.Is(err, io.EOF) {
 				slog.Debug("Transport read error", "error", err)
 			}
 			return
 		}
 
-		if n > 0 {
-			s.mu.Lock()
-			if !s.ended {
-				slog.Debug("O:A_WRTE")
-				chunk := make([]byte, n)
-				copy(chunk, buffer[:n])
-				writePacket := Assemble(A_WRTE, s.localID, s.remoteID, chunk)
-				s.socket.Write(writePacket)
-				s.needAck = true
-			}
-			s.mu.Unlock()
+		if n == 0 {
+			continue
 		}
+
+		s.mu.Lock()
+		if s.ended || s.transport == nil {
+			s.mu.Unlock()
+			return
+		}
+
+		slog.Debug("O:A_WRTE")
+		chunk := make([]byte, n)
+		copy(chunk, buffer[:n])
+		writePacket := Assemble(A_WRTE, s.localID, s.remoteID, chunk)
+		if err := s.socket.Write(writePacket); err != nil {
+			s.mu.Unlock()
+			return
+		}
+		s.needAck = true
+		s.mu.Unlock()
 	}
 }
 
-func (s *Service) tryPush() {
-	// This is called with lock held
-	if s.needAck || s.ended || s.transport == nil {
-		return
-	}
-
-	buffer := make([]byte, s.socket.MaxPayload())
-	n, err := s.transport.Read(buffer)
-	if err != nil || n == 0 {
-		return
-	}
-
-	slog.Debug("O:A_WRTE")
-	chunk := buffer[:n]
-	writePacket := Assemble(A_WRTE, s.localID, s.remoteID, chunk)
-	s.socket.Write(writePacket)
-	s.needAck = true
-}
-
-// encodeData encodes data with length prefix for ADB protocol
+// encodeData encodes data with a length prefix for the ADB protocol.
 func encodeData(data []byte) []byte {
-	length := make([]byte, 4)
-	// Write length in hex ASCII
-	lengthStr := fmt.Sprintf("%04x", len(data))
-	copy(length, lengthStr)
-
-	var buf bytes.Buffer
-	buf.Write(length)
-	buf.Write(data)
-	return buf.Bytes()
+	return fmt.Appendf(nil, "%04x%s", len(data), data)
 }

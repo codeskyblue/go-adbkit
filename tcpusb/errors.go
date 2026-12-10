@@ -12,9 +12,10 @@ var (
 	// ErrAuthFailed indicates authentication failed
 	ErrAuthFailed = errors.New("authentication failed")
 
-	// ErrPrematurePacket indicates a packet was received before transport was ready
-	ErrPrematurePacket = errors.New("premature packet")
-
 	// ErrLateTransport indicates transport was established too late
 	ErrLateTransport = errors.New("late transport")
+
+	// ErrDeviceUnavailable indicates the source device can no longer be
+	// reached through the local adb server.
+	ErrDeviceUnavailable = errors.New("device unavailable")
 )

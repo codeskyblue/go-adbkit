@@ -5,123 +5,206 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/codeskyblue/go-adbkit/adb"
 )
 
-// Server provides USB devices over TCP using a translating proxy
+const (
+	// DefaultHandshakeTimeout bounds how long a freshly accepted connection
+	// may take to complete the ADB handshake (CNXN/AUTH).
+	DefaultHandshakeTimeout = 10 * time.Second
+	// DefaultWriteTimeout bounds a single write to a client. Without it a
+	// stalled peer can block service and shutdown paths forever.
+	DefaultWriteTimeout = 30 * time.Second
+	// DefaultKeepAlivePeriod is the TCP keepalive period for client
+	// connections, used to detect half-open peers.
+	DefaultKeepAlivePeriod = 30 * time.Second
+
+	minAcceptBackoff = 5 * time.Millisecond
+	maxAcceptBackoff = time.Second
+)
+
+// ServerOptions tunes the TCP-USB bridge server.
+type ServerOptions struct {
+	// Serial is the source device serial used in the CNXN banner. When empty
+	// the serial is queried once when the server starts accepting.
+	Serial string
+	// HandshakeTimeout bounds how long a client may take to complete the ADB
+	// handshake. Zero means DefaultHandshakeTimeout.
+	HandshakeTimeout time.Duration
+	// WriteTimeout bounds a single write to a client. Zero means
+	// DefaultWriteTimeout.
+	WriteTimeout time.Duration
+	// KeepAlivePeriod is the TCP keepalive period for client connections.
+	// Zero means DefaultKeepAlivePeriod.
+	KeepAlivePeriod time.Duration
+}
+
+// Server provides USB devices over TCP using a translating proxy.
 type Server struct {
 	device      *adb.Device
 	authHandler AuthHandler
+	opts        ServerOptions
 	listener    net.Listener
-	connections []*Socket
+	connections map[*socket]struct{}
 	mu          sync.Mutex
 	closed      bool
+	deviceID    []byte
 }
 
-// NewServer creates a new TCP-USB bridge server
+// NewServer creates a new TCP-USB bridge server.
 func NewServer(device *adb.Device, authHandler AuthHandler) *Server {
-	return &Server{
+	return NewServerWithOptions(device, authHandler, ServerOptions{})
+}
+
+// NewServerWithOptions creates a new TCP-USB bridge server with options.
+func NewServerWithOptions(device *adb.Device, authHandler AuthHandler, opts ServerOptions) *Server {
+	srv := &Server{
 		device:      device,
 		authHandler: authHandler,
-		connections: make([]*Socket, 0),
-		closed:      false,
+		opts:        opts,
+		connections: make(map[*socket]struct{}),
 	}
+	if opts.Serial != "" {
+		srv.SetSerial(opts.Serial)
+	}
+	return srv
 }
 
-// Listen starts listening on the specified address
+// SetSerial sets the source device serial used in the CNXN banner. Setting it
+// avoids an adb server round trip when the server starts.
+func (srv *Server) SetSerial(serial string) {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	srv.deviceID = buildDeviceID(serial)
+}
+
+// Listen starts listening on the specified address.
 func (srv *Server) Listen(address string) error {
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		return err
 	}
 
+	slog.Info("TCP-USB bridge listening", "address", address)
+	slog.Info("Connect with", "command", fmt.Sprintf("adb connect %s", listener.Addr().String()))
+
+	return srv.Serve(listener)
+}
+
+// Serve accepts connections on listener until the server is closed.
+func (srv *Server) Serve(listener net.Listener) error {
 	srv.mu.Lock()
+	if srv.closed {
+		srv.mu.Unlock()
+		_ = listener.Close()
+		return net.ErrClosed
+	}
 	srv.listener = listener
 	srv.mu.Unlock()
 
-	slog.Info("TCP-USB bridge listening", "address", address)
-	slog.Info("Connect with", "command", fmt.Sprintf("adb connect %s", address))
+	// Resolve the banner once, before accepting. Real usage sets ServerOptions
+	// or calls SetSerial, so this is only a fallback for direct NewServer use.
+	srv.resolveSerial()
 
+	backoff := minAcceptBackoff
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
-			srv.mu.Lock()
-			closed := srv.closed
-			srv.mu.Unlock()
-
-			if closed {
+			if srv.isClosed() {
 				return nil
 			}
-			slog.Error("Accept error", "error", err)
+
+			// Transient errors (eg. EMFILE) must not spin the accept loop.
+			slog.Warn("Accept error", "error", err, "retry_in", backoff)
+			time.Sleep(backoff)
+			backoff = min(backoff*2, maxAcceptBackoff)
 			continue
 		}
 
-		socket := NewSocket(srv.device, conn, srv.authHandler)
-
-		srv.mu.Lock()
-		srv.connections = append(srv.connections, socket)
-		srv.mu.Unlock()
-
-		go func() {
-			defer func() {
-				srv.mu.Lock()
-				defer srv.mu.Unlock()
-				
-				// Skip cleanup if server is already closed
-				if srv.closed {
-					return
-				}
-				
-				// Remove from connections
-				for i, s := range srv.connections {
-					if s == socket {
-						srv.connections = append(srv.connections[:i], srv.connections[i+1:]...)
-						break
-					}
-				}
-			}()
-
-			if err := socket.Start(); err != nil {
-				slog.Debug("Socket closed", "error", err)
-			}
-		}()
+		backoff = minAcceptBackoff
+		srv.handleConn(conn)
 	}
 }
 
-// Close closes the server
+func (srv *Server) resolveSerial() {
+	srv.mu.Lock()
+	resolved := srv.deviceID != nil
+	srv.mu.Unlock()
+	if resolved || srv.device == nil {
+		return
+	}
+
+	serial, err := srv.device.Serial()
+	if err != nil {
+		slog.Warn("Failed to resolve device serial", "error", err)
+		serial = "unknown"
+	}
+	srv.SetSerial(serial)
+}
+
+func (srv *Server) handleConn(conn net.Conn) {
+	srv.mu.Lock()
+	if srv.closed {
+		srv.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	sock := newSocket(srv.device, conn, srv.authHandler, srv.opts, srv.deviceID)
+	srv.connections[sock] = struct{}{}
+	srv.mu.Unlock()
+
+	go func() {
+		defer func() {
+			srv.mu.Lock()
+			delete(srv.connections, sock)
+			srv.mu.Unlock()
+		}()
+
+		if err := sock.Start(); err != nil {
+			slog.Debug("Socket closed", "error", err)
+		}
+	}()
+}
+
+func (srv *Server) isClosed() bool {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	return srv.closed
+}
+
+// Close closes the server.
 func (srv *Server) Close() error {
 	srv.mu.Lock()
-	
+
 	if srv.closed {
 		srv.mu.Unlock()
 		return nil
 	}
-
 	srv.closed = true
 
-	// Copy connections to avoid holding lock while closing
-	connections := make([]*Socket, len(srv.connections))
-	copy(connections, srv.connections)
+	// Copy connections to avoid holding the lock while closing them.
+	connections := make([]*socket, 0, len(srv.connections))
+	for sock := range srv.connections {
+		connections = append(connections, sock)
+	}
 	srv.connections = nil
 
 	listener := srv.listener
 	srv.mu.Unlock()
 
-	// Close all connections without holding the lock
-	for _, conn := range connections {
-		conn.End()
+	for _, sock := range connections {
+		sock.End()
 	}
 
-	// Close listener
 	if listener != nil {
 		return listener.Close()
 	}
-
 	return nil
 }
 
-// Addr returns the listener address
+// Addr returns the listener address.
 func (srv *Server) Addr() net.Addr {
 	srv.mu.Lock()
 	defer srv.mu.Unlock()

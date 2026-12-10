@@ -29,3 +29,7 @@ go.work
 
 .DS_Store
 /cmd/usb-bridge/usb-bridge
+
+# Binaries built in the repo root (go build -o <name>)
+/adbkit
+/basic

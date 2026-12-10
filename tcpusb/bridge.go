@@ -1,3 +1,5 @@
+// Package tcpusb provides a USB-over-TCP bridge that exposes an ADB device
+// from a local adb server to remote clients using `adb connect`.
 package tcpusb
 
 import (
@@ -28,10 +30,10 @@ func DefaultConfig() Config {
 		Port:    6174,
 		ADBHost: "127.0.0.1",
 		ADBPort: 5037,
-		AuthHandler: func(publicKey []byte) error {
-			// Default: always accept connections
-			return nil
-		},
+		// nil means "trust any host key": the bridge accepts the client's
+		// signature and connects immediately. Set AuthHandler to require the
+		// public-key flow and decide per key.
+		AuthHandler: nil,
 	}
 }
 
@@ -46,12 +48,7 @@ func NewBridge(serial string) *Bridge {
 
 // Start starts the USB-to-TCP bridge server
 func (b *Bridge) Start() error {
-	client := adb.NewClientWithOptions(adb.ClientOptions{
-		Host: b.Config.ADBHost,
-		Port: b.Config.ADBPort,
-	})
-	device := client.Device(adb.DeviceWithSerial(b.Serial))
-	server := NewServer(device, b.Config.AuthHandler)
+	server := b.newServer()
 
 	address := fmt.Sprintf(":%d", b.Config.Port)
 	b.Logger.Info("Starting USB-to-TCP bridge", "device", b.Serial, "port", b.Config.Port)
@@ -61,12 +58,7 @@ func (b *Bridge) Start() error {
 
 // StartWithServer starts the bridge and returns the server instance for manual control
 func (b *Bridge) StartWithServer() (*Server, error) {
-	client := adb.NewClientWithOptions(adb.ClientOptions{
-		Host: b.Config.ADBHost,
-		Port: b.Config.ADBPort,
-	})
-	device := client.Device(adb.DeviceWithSerial(b.Serial))
-	server := NewServer(device, b.Config.AuthHandler)
+	server := b.newServer()
 
 	address := fmt.Sprintf(":%d", b.Config.Port)
 	b.Logger.Info("Starting USB-to-TCP bridge", "device", b.Serial, "port", b.Config.Port)
@@ -78,4 +70,13 @@ func (b *Bridge) StartWithServer() (*Server, error) {
 	}()
 
 	return server, nil
+}
+
+func (b *Bridge) newServer() *Server {
+	client := adb.NewClientWithOptions(adb.ClientOptions{
+		Host: b.Config.ADBHost,
+		Port: b.Config.ADBPort,
+	})
+	device := client.Device(adb.DeviceWithSerial(b.Serial))
+	return NewServerWithOptions(device, b.Config.AuthHandler, ServerOptions{Serial: b.Serial})
 }
