@@ -19,12 +19,12 @@ func TestParseGetpropOutput(t *testing.T) {
 
 	// Verify parsed properties
 	expectedProps := map[string]string{
-		"ro.build.version.sdk":    "29",
-		"ro.product.model":        "Pixel 3",
-		"ro.product.manufacturer": "Google",
+		"ro.build.version.sdk":     "29",
+		"ro.product.model":         "Pixel 3",
+		"ro.product.manufacturer":  "Google",
 		"ro.build.version.release": "10",
-		"persist.sys.locale":      "en-US",
-		"ro.build.date":           "Thu Jan  2 12:34:56 CST 2020",
+		"persist.sys.locale":       "en-US",
+		"ro.build.date":            "Thu Jan  2 12:34:56 CST 2020",
 	}
 
 	for key, expectedValue := range expectedProps {
@@ -80,4 +80,3 @@ invalid line without brackets
 		t.Errorf("parseGetpropOutput() returned %d items, want %d", len(props), len(expectedProps))
 	}
 }
-

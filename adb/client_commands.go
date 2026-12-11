@@ -2,6 +2,7 @@ package adb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -18,25 +19,17 @@ func (c *Client) SendHostCommandContext(ctx context.Context, cmd string) ([]byte
 	}
 	defer conn.Close()
 
-	if done := ctx.Done(); done != nil {
-		go func() {
-			<-done
-			_ = conn.Close()
-		}()
+	// Bound the whole exchange by ctx and stop watching it on return; a
+	// lingering watcher goroutine would outlive every successful command.
+	stop, err := bindContext(ctx, conn)
+	if err != nil {
+		return nil, err
 	}
-
-	if deadline, ok := ctx.Deadline(); ok {
-		if err := conn.SetDeadline(deadline); err != nil {
-			return nil, err
-		}
-	}
+	defer stop()
 
 	status, err := sendADBCommand(conn, cmd)
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		return nil, err
+		return nil, contextError(ctx, err)
 	}
 	if status == StatusFail {
 		payload, _ := readLengthPrefixed(conn)
@@ -48,11 +41,11 @@ func (c *Client) SendHostCommandContext(ctx context.Context, cmd string) ([]byte
 		// Network errors (timeout, connection closed) should propagate,
 		// parse errors (not a valid length prefix) fall through to raw read.
 		if _, ok := err.(net.Error); ok {
-			return nil, err
+			return nil, contextError(ctx, err)
 		}
 		rest, _ := io.ReadAll(conn)
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
 		}
 		return rest, nil
 	}
@@ -212,16 +205,23 @@ func (c *Client) TrackDevicesWithCallback(callback func([]DeviceInfo)) error {
 	}
 	defer conn.Close()
 
-	scanner := newScanner(conn)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+	for {
+		payload, err := readLengthPrefixed(conn)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+
+		// Each update is a length-prefixed block; devices are "serial state"
+		// pairs separated by whitespace/newlines.
+		line := strings.Join(strings.Fields(string(payload)), " ")
 		if line == "" {
 			continue
 		}
-		devices := parseDevicesList(line)
-		callback(devices)
+		callback(parseDevicesList(line))
 	}
-	return scanner.Err()
 }
 
 // parseDevicesList parses a device list line

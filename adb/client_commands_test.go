@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -270,5 +271,27 @@ func TestKillServer(t *testing.T) {
 	// Kill returns true if the response has empty payload
 	if !killed {
 		t.Errorf("KillServer() = %v, want true", killed)
+	}
+}
+
+func TestSendHostCommandContextDeadlineCoversRead(t *testing.T) {
+	addr := startFakeADBServer(t, func(conn net.Conn) {
+		if _, err := readADBMessage(conn); err != nil {
+			return
+		}
+		// Never reply: the status read must be bounded by the context.
+		_, _ = io.Copy(io.Discard, conn)
+	})
+
+	client := NewClientWithConnector(dialConnector{addr: addr})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	_, err := callWithGuard(t, 3*time.Second, func() ([]byte, error) {
+		return client.SendHostCommandContext(ctx, "host:devices")
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("SendHostCommandContext() error = %v, want %v", err, context.DeadlineExceeded)
 	}
 }
