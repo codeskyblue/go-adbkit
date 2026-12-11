@@ -66,7 +66,7 @@ func main() {
 
 ```go
 // Get a device
-device := client.Device("device-serial")
+device := client.Device(adb.DeviceWithSerial("device-serial"))
 
 // Run a shell command
 output, err := device.RunCommand("getprop ro.product.model")
@@ -92,7 +92,7 @@ The shell protocol v2 keeps stdout and stderr separate and reports the remote
 exit code. `RunCommandV2` uses it automatically.
 
 ```go
-device := client.Device("device-serial")
+device := client.Device(adb.DeviceWithSerial("device-serial"))
 
 // Check whether the device supports shell v2 before using it.
 supported, err := device.HasFeature("shell_v2")
@@ -144,7 +144,7 @@ exitCode, err := session.Wait()
 ### File Operations
 
 ```go
-device := client.Device("device-serial")
+device := client.Device(adb.DeviceWithSerial("device-serial"))
 
 // List files
 entries, err := device.Readdir("/sdcard/")
@@ -200,7 +200,7 @@ if err != nil {
 ### Port Forwarding
 
 ```go
-device := client.Device("device-serial")
+device := client.Device(adb.DeviceWithSerial("device-serial"))
 
 // Forward local port to device
 success, err := device.Forward("tcp:8080", "tcp:8080")
@@ -252,7 +252,7 @@ if err != nil {
 
 ```go
 // Using Device methods
-device := client.Device("device-serial")
+device := client.Device(adb.DeviceWithSerial("device-serial"))
 
 // List installed packages
 packages, err := device.GetPackages()
@@ -292,7 +292,7 @@ if err != nil {
 ### Intent Management
 
 ```go
-device := client.Device("device-serial")
+device := client.Device(adb.DeviceWithSerial("device-serial"))
 
 // Start an activity
 err := device.StartActivity(adb.StartActivityOptions{
@@ -321,7 +321,7 @@ if err != nil {
 ### Network Operations
 
 ```go
-device := client.Device("device-serial")
+device := client.Device(adb.DeviceWithSerial("device-serial"))
 
 // Switch to TCP/IP mode
 success, err := device.TcpIp(5555)
@@ -361,7 +361,7 @@ defer conn.Close()
 ### Screen Capture
 
 ```go
-device := client.Device("device-serial")
+device := client.Device(adb.DeviceWithSerial("device-serial"))
 
 // Capture screen using screencap (faster, recommended)
 img, err := device.Screencap()
@@ -443,7 +443,7 @@ ok, err := client.KillServer()
 
 ```go
 // Get a device
-device := client.Device("device-serial")
+device := client.Device(adb.DeviceWithSerial("device-serial"))
 
 // Get device information
 serial, err := device.Serial()
@@ -467,7 +467,7 @@ fmt.Printf("Output: %s\n", output)
 #### Port Forwarding
 
 ```go
-device := client.Device("device-serial")
+device := client.Device(adb.DeviceWithSerial("device-serial"))
 
 // Forward local port to device
 success, err := device.Forward("tcp:8080", "tcp:8080")
@@ -485,7 +485,7 @@ forwards, err := client.ListForwards()
 #### Screen Capture
 
 ```go
-device := client.Device("device-serial")
+device := client.Device(adb.DeviceWithSerial("device-serial"))
 
 // Get framebuffer as image.Image
 img, err := device.Framebuffer()
@@ -510,7 +510,7 @@ if err != nil {
 For device-specific operations, use `Device`:
 
 ```go
-device := client.Device("device-serial")
+device := client.Device(adb.DeviceWithSerial("device-serial"))
 
 // Device Information
 serial, err := device.Serial()
@@ -584,7 +584,7 @@ conn, err = device.OpenSocketContext(ctx, "localabstract:scrcpy")
 For advanced file operations, use the Sync service:
 
 ```go
-device := client.Device("device-serial")
+device := client.Device(adb.DeviceWithSerial("device-serial"))
 
 // Create a new sync service
 sync, err := device.NewSyncService()
@@ -594,7 +594,7 @@ if err != nil {
 defer sync.Close()
 
 // List files
-entries, err := sync.List("/sdcard/")
+entries, err := sync.Readdir("/sdcard/")
 if err != nil {
     log.Fatal(err)
 }

@@ -1,8 +1,12 @@
 package adb
 
 import (
+	"encoding/binary"
+	"io"
+	"net"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDevicePush(t *testing.T) {
@@ -48,5 +52,123 @@ func TestDevicePush(t *testing.T) {
 	}
 	if err := client.Conn.CheckRequest(); err != nil {
 		t.Fatalf("CheckRequest error = %v", err)
+	}
+}
+
+// TestDevicePullClosesSyncConnection verifies that closing the reader returned
+// by Pull also closes the underlying sync connection instead of leaking it.
+func TestDevicePullClosesSyncConnection(t *testing.T) {
+	closed := make(chan struct{})
+
+	addr := startFakeADBServer(t, func(conn net.Conn) {
+		// host:transport:<serial>
+		if _, err := readADBMessage(conn); err != nil {
+			return
+		}
+		if _, err := conn.Write([]byte(StatusOkay)); err != nil {
+			return
+		}
+		// sync:
+		if _, err := readADBMessage(conn); err != nil {
+			return
+		}
+		if _, err := conn.Write([]byte(StatusOkay)); err != nil {
+			return
+		}
+		// RECV <path>
+		if _, _, err := readSyncCommand(conn); err != nil {
+			return
+		}
+		if _, err := conn.Write([]byte("DONE" + string([]byte{0, 0, 0, 0}))); err != nil {
+			return
+		}
+		// The pull reader has all data; wait for it to close the connection.
+		_, _ = io.Copy(io.Discard, conn)
+		close(closed)
+	})
+
+	client := NewClientWithConnector(dialConnector{addr: addr})
+	device := client.Device(DeviceWithSerial("fake"))
+
+	reader, err := device.Pull("/data/local/tmp/empty")
+	if err != nil {
+		t.Fatalf("Pull() error = %v", err)
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("reading pull stream: %v", err)
+	}
+	if len(data) != 0 {
+		t.Fatalf("pull data = %q, want empty", data)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("sync connection was not closed after Pull reader Close")
+	}
+}
+
+// TestDevicePullClosesConnectionOnPartialRead makes sure an aborted pull does
+// not leave the sync connection open either.
+func TestDevicePullClosesConnectionOnPartialRead(t *testing.T) {
+	closed := make(chan struct{})
+	release := make(chan struct{})
+
+	addr := startFakeADBServer(t, func(conn net.Conn) {
+		if _, err := readADBMessage(conn); err != nil {
+			return
+		}
+		if _, err := conn.Write([]byte(StatusOkay)); err != nil {
+			return
+		}
+		if _, err := readADBMessage(conn); err != nil {
+			return
+		}
+		if _, err := conn.Write([]byte(StatusOkay)); err != nil {
+			return
+		}
+		if _, _, err := readSyncCommand(conn); err != nil {
+			return
+		}
+		// Send one DATA chunk but never DONE, so the reader blocks.
+		payload := []byte("partial")
+		if _, err := conn.Write([]byte("DATA")); err != nil {
+			return
+		}
+		if err := binary.Write(conn, binary.LittleEndian, uint32(len(payload))); err != nil {
+			return
+		}
+		if _, err := conn.Write(payload); err != nil {
+			return
+		}
+		<-release
+		_, _ = io.Copy(io.Discard, conn)
+		close(closed)
+	})
+
+	client := NewClientWithConnector(dialConnector{addr: addr})
+	device := client.Device(DeviceWithSerial("fake"))
+
+	reader, err := device.Pull("/data/local/tmp/partial")
+	if err != nil {
+		t.Fatalf("Pull() error = %v", err)
+	}
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(reader, buf); err != nil {
+		t.Fatalf("reading pull stream: %v", err)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	close(release)
+
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("sync connection was not closed after aborting a pull")
 	}
 }

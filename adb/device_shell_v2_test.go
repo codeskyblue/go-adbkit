@@ -307,3 +307,60 @@ func TestShellV2SessionStdin(t *testing.T) {
 		t.Fatalf("Wait() error = %v", err)
 	}
 }
+
+func TestShellV2SessionCloseStdinAndResize(t *testing.T) {
+	clientConn, deviceConn := net.Pipe()
+
+	session := &ShellV2Session{
+		transport: NewTransport(deviceConn),
+		stdout:    newShellV2Stream(),
+		stderr:    newShellV2Stream(),
+		done:      make(chan struct{}),
+	}
+	go session.readLoop()
+
+	type packet struct {
+		id      byte
+		payload []byte
+	}
+	packets := make(chan packet, 2)
+	go func() {
+		for i := 0; i < 2; i++ {
+			id, payload, err := readShellV2Packet(clientConn)
+			if err != nil {
+				close(packets)
+				return
+			}
+			packets <- packet{id: id, payload: payload}
+		}
+		// Keep the peer open until the session closes.
+		buf := make([]byte, 1)
+		for {
+			if _, err := clientConn.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	if err := session.CloseStdin(); err != nil {
+		t.Fatalf("CloseStdin() error = %v", err)
+	}
+	if err := session.Resize(24, 80); err != nil {
+		t.Fatalf("Resize() error = %v", err)
+	}
+
+	got := <-packets
+	if got.id != shellV2IDCloseStdin || len(got.payload) != 0 {
+		t.Fatalf("first packet = %d %q, want CloseStdin", got.id, got.payload)
+	}
+	got = <-packets
+	if got.id != shellV2IDWindowSizeChange {
+		t.Fatalf("second packet id = %d, want WindowSizeChange", got.id)
+	}
+	if string(got.payload) != "24x80,0x0\x00" {
+		t.Fatalf("resize payload = %q", got.payload)
+	}
+
+	clientConn.Close()
+	<-session.done
+}

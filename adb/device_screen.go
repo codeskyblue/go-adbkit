@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"image"
-	"image/color"
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
@@ -92,6 +91,15 @@ func (d *Device) OpenLogcat(options string) (net.Conn, error) {
 // decodeFramebuffer decodes raw framebuffer data into an image.Image
 func decodeFramebuffer(data []byte, width, height, bpp int, meta map[string]uint32) (image.Image, error) {
 	bytesPerPixel := bpp / 8
+	if width <= 0 || height <= 0 {
+		return nil, fmt.Errorf("invalid framebuffer size: %dx%d", width, height)
+	}
+	if bytesPerPixel <= 0 || bytesPerPixel > 4 {
+		return nil, fmt.Errorf("unsupported framebuffer bpp: %d", bpp)
+	}
+	if needed := width * height * bytesPerPixel; len(data) < needed {
+		return nil, fmt.Errorf("framebuffer data too short: got %d bytes, need %d", len(data), needed)
+	}
 
 	img := image.NewRGBA(image.Rect(0, 0, width, height))
 
@@ -110,6 +118,7 @@ func decodeFramebuffer(data []byte, width, height, bpp int, meta map[string]uint
 	alphaMask := uint32(0xFFFFFFFF>>(32-alphaLength)) << alphaOffset
 
 	for y := 0; y < height; y++ {
+		row := img.Pix[y*img.Stride : y*img.Stride+width*4]
 		for x := 0; x < width; x++ {
 			offset := (y*width + x) * bytesPerPixel
 			pixel := uint32(0)
@@ -140,7 +149,13 @@ func decodeFramebuffer(data []byte, width, height, bpp int, meta map[string]uint
 				alpha = alpha << (8 - alphaLength)
 			}
 
-			img.SetRGBA(x, y, color.RGBA{R: red, G: green, B: blue, A: alpha})
+			// Write directly into the image buffer: SetRGBA does a bounds
+			// check and a color model conversion for every pixel.
+			i := x * 4
+			row[i+0] = red
+			row[i+1] = green
+			row[i+2] = blue
+			row[i+3] = alpha
 		}
 	}
 

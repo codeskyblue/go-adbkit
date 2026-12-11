@@ -36,14 +36,38 @@ func (d *Device) Readdir(path string) ([]string, error) {
 	return files, nil
 }
 
-// Pull pulls a file from the device using sync service
+// Pull pulls a file from the device using sync service.
+//
+// The returned reader owns the sync connection: closing it also closes the
+// underlying service connection.
 func (d *Device) Pull(path string) (io.ReadCloser, error) {
 	syncService, err := d.NewSyncService()
 	if err != nil {
 		return nil, err
 	}
 
-	return syncService.Pull(path)
+	reader, err := syncService.Pull(path)
+	if err != nil {
+		_ = syncService.Close()
+		return nil, err
+	}
+
+	return &syncPullReader{ReadCloser: reader, syncService: syncService}, nil
+}
+
+// syncPullReader closes the sync service together with the pull stream so a
+// completed or aborted pull does not leak a connection to the adb server.
+type syncPullReader struct {
+	io.ReadCloser
+	syncService *SyncService
+}
+
+func (r *syncPullReader) Close() error {
+	err := r.ReadCloser.Close()
+	if closeErr := r.syncService.Close(); err == nil {
+		err = closeErr
+	}
+	return err
 }
 
 // Push pushes a file to the device using sync service

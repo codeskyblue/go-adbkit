@@ -171,7 +171,8 @@ func (s *SyncService) PushContent(data []byte, filePath string, opts SyncPushOpt
 	return s.writeData(data, uint32(opts.Mtime))
 }
 
-// Push pushes a stream to a file on the device
+// Push pushes a stream to a file on the device. The reader is consumed in
+// chunks, so pushing a large file does not require buffering it in memory.
 func (s *SyncService) Push(reader io.Reader, filePath string, opts SyncPushOptions) error {
 	if opts.Mode == 0 {
 		opts.Mode = DEFAULT_CHMOD
@@ -183,13 +184,23 @@ func (s *SyncService) Push(reader io.Reader, filePath string, opts SyncPushOptio
 		return err
 	}
 
-	// Read all data from reader
-	data, err := io.ReadAll(reader)
-	if err != nil {
-		return err
+	buffer := make([]byte, DATA_MAX_LENGTH)
+	for {
+		n, readErr := reader.Read(buffer)
+		if n > 0 {
+			if err := s.writeChunk(buffer[:n]); err != nil {
+				return err
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return readErr
+		}
 	}
 
-	return s.writeData(data, uint32(opts.Mtime))
+	return s.finishWrite(uint32(opts.Mtime))
 }
 
 // Pull pulls a file from the device
@@ -221,27 +232,28 @@ func (s *SyncService) ReadFile(filePath string) ([]byte, error) {
 
 // writeData writes data to the device
 func (s *SyncService) writeData(data []byte, timestamp uint32) error {
-	offset := 0
-	totalLen := len(data)
-
-	for offset < totalLen {
-		chunkSize := DATA_MAX_LENGTH
-		if offset+chunkSize > totalLen {
-			chunkSize = totalLen - offset
-		}
-
-		chunk := data[offset : offset+chunkSize]
-		if err := s.sendCommandWithLength(SYNC_DATA, uint32(len(chunk))); err != nil {
+	for offset := 0; offset < len(data); {
+		end := min(offset+DATA_MAX_LENGTH, len(data))
+		if err := s.writeChunk(data[offset:end]); err != nil {
 			return err
 		}
-
-		if _, err := s.conn.Write(chunk); err != nil {
-			return err
-		}
-
-		offset += chunkSize
+		offset = end
 	}
 
+	return s.finishWrite(timestamp)
+}
+
+// writeChunk sends one DATA packet with its payload.
+func (s *SyncService) writeChunk(chunk []byte) error {
+	if err := s.sendCommandWithLength(SYNC_DATA, uint32(len(chunk))); err != nil {
+		return err
+	}
+	_, err := s.conn.Write(chunk)
+	return err
+}
+
+// finishWrite terminates a push and waits for OKAY or FAIL.
+func (s *SyncService) finishWrite(timestamp uint32) error {
 	// Send DONE command with timestamp
 	if err := s.sendCommandWithLength(SYNC_DONE, timestamp); err != nil {
 		return err

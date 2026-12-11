@@ -110,14 +110,16 @@ func (d *Device) Root() (bool, error) {
 	return false, fmt.Errorf("%s", strings.TrimSpace(out))
 }
 
-// WaitForDevice waits for the device to be available
+// WaitForDevice waits for the device to be available.
+//
+// The adb server may send a non-empty informational payload for this request,
+// so success is determined by the command completing, not by an empty reply.
 func (d *Device) WaitForDevice() (bool, error) {
 	cmd := fmt.Sprintf("%s:wait-for-device", d.descriptor.getHostPrefix())
-	payload, err := d.client.SendHostCommand(cmd)
-	if err != nil {
+	if _, err := d.client.SendHostCommand(cmd); err != nil {
 		return false, err
 	}
-	return len(payload) == 0, nil
+	return true, nil
 }
 
 // WaitForDeviceWithTimeout waits for a device with a timeout

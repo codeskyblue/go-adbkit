@@ -516,3 +516,36 @@ func TestBridgeKnownPublicKeys(t *testing.T) {
 		t.Errorf("knownPublicKeys() = %v, want empty", got)
 	}
 }
+
+func TestBridgeStartWithServer(t *testing.T) {
+	bridge := NewBridge("serial")
+	bridge.Config.Port = 0
+	bridge.Config.KnownPublicKeys = []string{}
+
+	server, err := bridge.StartWithServer()
+	if err != nil {
+		t.Fatalf("StartWithServer() error = %v", err)
+	}
+	if server == nil {
+		t.Fatal("StartWithServer() returned a nil server")
+	}
+
+	t.Cleanup(func() { server.Close() })
+
+	deadline := time.Now().Add(2 * time.Second)
+	for server.Addr() == nil && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if server.Addr() == nil {
+		t.Fatal("server never started listening")
+	}
+}
+
+func TestBridgeNewServerInvalidKey(t *testing.T) {
+	bridge := NewBridge("serial")
+	bridge.Config.KnownPublicKeys = []string{"not-a-valid-public-key"}
+
+	if _, err := bridge.newServer(); err == nil {
+		t.Fatal("newServer() should reject an invalid known public key")
+	}
+}
