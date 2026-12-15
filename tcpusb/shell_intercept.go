@@ -23,7 +23,8 @@ const (
 // Handlers write standard output with Write and standard error with
 // WriteStderr, and may set an exit code with SetExitCode. For legacy shell
 // and exec services the output streams are merged into one raw stream and the
-// exit code is not transmitted, matching the adb protocol.
+// exit code is not transmitted. Shell v2 PTY sessions merge stderr into stdout
+// but still transmit the exit code.
 //
 // If the handler returns a non-nil error, the bridge reports it on stderr
 // (merged into the raw stream for legacy/exec services) with exit code 1.
@@ -92,6 +93,7 @@ func (i *ShellInterceptor) matchShell(command string) (ShellHandler, string, boo
 type shellTarget struct {
 	command string
 	v2      bool
+	pty     bool
 }
 
 // parseShellService recognizes ADB services that run a command: shell:<cmd>,
@@ -106,14 +108,16 @@ func parseShellService(serviceName string) (shellTarget, bool) {
 	case dest == "shell" || dest == "exec":
 		return shellTarget{command: command}, true
 	case strings.HasPrefix(dest, "shell,"):
-		v2 := false
+		target := shellTarget{command: command}
 		for _, opt := range strings.Split(dest, ",")[1:] {
-			if opt == "v2" {
-				v2 = true
-				break
+			switch opt {
+			case "v2":
+				target.v2 = true
+			case "pty":
+				target.pty = true
 			}
 		}
-		return shellTarget{command: command, v2: v2}, true
+		return target, true
 	default:
 		return shellTarget{}, false
 	}
@@ -168,6 +172,7 @@ func unquoteShellArgs(s string) string {
 // it for the service protocol in use.
 type ShellOutput struct {
 	v2       bool
+	pty      bool
 	raw      bytes.Buffer
 	framed   bytes.Buffer
 	exitCode int
@@ -184,11 +189,13 @@ func (o *ShellOutput) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// WriteStderr writes to standard error. For legacy shell and exec services
-// standard error is merged into the output stream.
+// WriteStderr writes to standard error. For legacy shell, exec, and shell v2
+// PTY services standard error is merged into the output stream.
 func (o *ShellOutput) WriteStderr(p []byte) (int, error) {
-	if o.v2 {
+	if o.v2 && !o.pty {
 		o.writeFrame(shellV2Stderr, p)
+	} else if o.v2 {
+		o.writeFrame(shellV2Stdout, p)
 	} else {
 		o.raw.Write(p)
 	}
@@ -252,6 +259,7 @@ type interceptedService struct {
 	remoteID uint32
 	args     string
 	v2       bool
+	pty      bool
 	handler  ShellHandler
 
 	mu      sync.Mutex
@@ -269,6 +277,7 @@ func newInterceptedService(sock *socket, localID, remoteID uint32, target shellT
 		remoteID: remoteID,
 		args:     args,
 		v2:       target.v2,
+		pty:      target.pty,
 		handler:  handler,
 	}
 	s.cond = sync.NewCond(&s.mu)
@@ -310,7 +319,7 @@ func (s *interceptedService) handleOpenPacket() error {
 		return err
 	}
 
-	out := &ShellOutput{v2: s.v2}
+	out := &ShellOutput{v2: s.v2, pty: s.pty}
 	err := s.handler(ctx, s.args, out)
 	if err != nil {
 		slog.Debug("Intercepted shell handler failed", "error", err)

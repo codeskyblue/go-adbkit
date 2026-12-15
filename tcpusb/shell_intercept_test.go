@@ -201,10 +201,13 @@ func TestParseShellService(t *testing.T) {
 		ok      bool
 		command string
 		v2      bool
+		pty     bool
 	}{
 		{service: "shell:emu geo fix 1 2", ok: true, command: "emu geo fix 1 2"},
 		{service: "shell,v2,TERM=xterm-256color,raw:emu avd name", ok: true, command: "emu avd name", v2: true},
 		{service: "shell,v2:emu avd name", ok: true, command: "emu avd name", v2: true},
+		{service: "shell,v2,pty:emu avd name", ok: true, command: "emu avd name", v2: true, pty: true},
+		{service: "shell,pty,v2:emu avd name", ok: true, command: "emu avd name", v2: true, pty: true},
 		{service: "shell,raw:emu avd name", ok: true, command: "emu avd name"},
 		{service: "exec:emu avd name", ok: true, command: "emu avd name"},
 		{service: "sync:", ok: false},
@@ -221,9 +224,9 @@ func TestParseShellService(t *testing.T) {
 		if !ok {
 			continue
 		}
-		if target.command != tc.command || target.v2 != tc.v2 {
-			t.Errorf("parseShellService(%q) = {%q v2=%v}, want {%q v2=%v}",
-				tc.service, target.command, target.v2, tc.command, tc.v2)
+		if target.command != tc.command || target.v2 != tc.v2 || target.pty != tc.pty {
+			t.Errorf("parseShellService(%q) = {%q v2=%v pty=%v}, want {%q v2=%v pty=%v}",
+				tc.service, target.command, target.v2, target.pty, tc.command, tc.v2, tc.pty)
 		}
 	}
 }
@@ -406,6 +409,50 @@ func TestShellInterceptV2ErrorExitCode(t *testing.T) {
 	}
 	if frames[1].id != shellV2Exit || !bytes.Equal(frames[1].payload, []byte{1}) {
 		t.Fatalf("exit frame = id %d %v", frames[1].id, frames[1].payload)
+	}
+}
+
+func TestShellInterceptV2PTY(t *testing.T) {
+	interceptor := NewShellInterceptor()
+	interceptor.Register("test", func(ctx context.Context, args string, out *ShellOutput) error {
+		_, _ = out.Write([]byte("stdout"))
+		_, _ = out.WriteStderr([]byte("stderr"))
+		if args == "error" {
+			return errors.New("handler error")
+		}
+		out.SetExitCode(7)
+		return nil
+	})
+	fake := startFakeADB(t, fakeADBOptions{serial: "emulator-5554"})
+	c := dialBridge(t, startInterceptServer(t, fake, interceptor))
+	c.handshake()
+
+	for _, tc := range []struct {
+		command string
+		exit    byte
+		message string
+	}{
+		{command: "shell,v2,pty:test", exit: 7},
+		{command: "shell,pty,v2:test error", exit: 1, message: "handler error\n"},
+	} {
+		deviceID := c.open(tc.command)
+		frames := parseShellV2Frames(t, readServiceOutput(t, c, deviceID))
+		wantFrames := 3
+		if tc.message != "" {
+			wantFrames++
+		}
+		if len(frames) != wantFrames || frames[0].id != shellV2Stdout ||
+			string(frames[0].payload) != "stdout" || frames[1].id != shellV2Stdout ||
+			string(frames[1].payload) != "stderr" {
+			t.Fatalf("%s: frames = %+v", tc.command, frames)
+		}
+		if tc.message != "" && (frames[2].id != shellV2Stdout || string(frames[2].payload) != tc.message) {
+			t.Fatalf("%s: error frame = %+v", tc.command, frames[2])
+		}
+		exit := frames[len(frames)-1]
+		if exit.id != shellV2Exit || !bytes.Equal(exit.payload, []byte{tc.exit}) {
+			t.Fatalf("%s: exit frame = %+v", tc.command, exit)
+		}
 	}
 }
 

@@ -40,7 +40,7 @@ type ShellV2Options struct {
 	Term string
 	// PTY allocates a pseudo-terminal for the session. When false (the
 	// default), the command runs in raw mode. Raw mode is required to keep
-	// stdout and stderr separate and to receive a real exit code.
+	// stdout and stderr separate.
 	PTY bool
 }
 
