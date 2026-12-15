@@ -113,7 +113,8 @@ fmt.Printf("exit code: %d\n", result.ExitCode)
 ```
 
 For interactive sessions, open a session and use `Write` for stdin. Use
-`ShellV2WithOptions` to set `TERM` and allocate a PTY.
+`ShellV2WithOptions` to set `TERM` and allocate a PTY. PTY sessions merge
+stderr into stdout while still reporting an exit code.
 
 ```go
 session, err := device.ShellV2WithOptions("sh", adb.ShellV2Options{
@@ -128,7 +129,7 @@ defer session.Close()
 // Send input to the remote shell.
 session.Write([]byte("echo hello\n"))
 
-// Read output (stdout and stderr are separate streams).
+// Read output (PTY sessions deliver both streams on stdout).
 go io.Copy(os.Stdout, session.Stdout())
 go io.Copy(os.Stderr, session.Stderr())
 
