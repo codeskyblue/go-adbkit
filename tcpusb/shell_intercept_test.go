@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -264,6 +265,46 @@ func TestShellInterceptorCommandMatching(t *testing.T) {
 // ---------------------------------------------------------------------------
 // intercepted emu command tests
 // ---------------------------------------------------------------------------
+
+func TestReadConsoleReply(t *testing.T) {
+	tests := []struct {
+		reply string
+		ok    bool
+		err   error
+	}{
+		{reply: "output\r\nOK\r\n", ok: true},
+		{reply: "KO: failed\r\n"},
+		{reply: "", err: io.EOF},
+		{reply: "partial output\n", err: io.EOF},
+		{reply: "OK", err: io.EOF},
+	}
+	for _, tc := range tests {
+		reply, ok, err := readConsoleReply(bufio.NewReader(strings.NewReader(tc.reply)))
+		if reply != tc.reply || ok != tc.ok || !errors.Is(err, tc.err) {
+			t.Errorf("readConsoleReply(%q) = %q, %v, %v; want %q, %v, %v",
+				tc.reply, reply, ok, err, tc.reply, tc.ok, tc.err)
+		}
+	}
+}
+
+func TestShellInterceptConsoleDisconnect(t *testing.T) {
+	fc := startFakeConsole(t, "", nil)
+	interceptor := NewShellInterceptor()
+	interceptor.Register("emu", NewEmuConsoleHandler(EmuConsoleOptions{
+		Port: fc.port(), TokenPath: filepath.Join(t.TempDir(), "missing"),
+	}))
+	fake := startFakeADB(t, fakeADBOptions{serial: "emulator-5554"})
+	c := dialBridge(t, startInterceptServer(t, fake, interceptor))
+	c.handshake()
+
+	deviceID := c.open("shell,v2,raw:emu quit")
+	frames := parseShellV2Frames(t, readServiceOutput(t, c, deviceID))
+	if len(frames) != 2 || frames[0].id != shellV2Stderr ||
+		!strings.Contains(string(frames[0].payload), "emu: read reply: EOF") ||
+		frames[1].id != shellV2Exit || !bytes.Equal(frames[1].payload, []byte{1}) {
+		t.Fatalf("disconnect frames = %+v", frames)
+	}
+}
 
 func TestShellInterceptLegacyEmu(t *testing.T) {
 	fc := startFakeConsole(t, "secret-token", func(command string) string {

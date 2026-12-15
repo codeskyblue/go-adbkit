@@ -127,14 +127,18 @@ func readEmuAuthToken(path string) (string, error) {
 }
 
 // readConsoleReply reads lines until the console terminator ("OK" or a "KO"
-// error). ok reports whether the reply ended with OK. An EOF without a
-// terminator (for example after `kill`) is treated as the end of the reply.
+// error). ok reports whether the reply ended with OK.
 func readConsoleReply(reader *bufio.Reader) (reply string, ok bool, err error) {
 	var b strings.Builder
 	for {
 		line, readErr := reader.ReadString('\n')
 		if len(line) > 0 {
 			b.WriteString(line)
+		}
+		if readErr != nil {
+			return b.String(), false, readErr
+		}
+		if len(line) > 0 {
 			trimmed := strings.TrimSpace(line)
 			if trimmed == "OK" {
 				return b.String(), true, nil
@@ -142,12 +146,6 @@ func readConsoleReply(reader *bufio.Reader) (reply string, ok bool, err error) {
 			if trimmed == "KO" || strings.HasPrefix(trimmed, "KO:") {
 				return b.String(), false, nil
 			}
-		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				return b.String(), true, nil
-			}
-			return b.String(), false, readErr
 		}
 	}
 }
