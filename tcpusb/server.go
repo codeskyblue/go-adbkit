@@ -40,6 +40,10 @@ type ServerOptions struct {
 	// KeepAlivePeriod is the TCP keepalive period for client connections.
 	// Zero means DefaultKeepAlivePeriod.
 	KeepAlivePeriod time.Duration
+	// ShellInterceptor handles shell-like service requests (shell:, shell,v2...
+	// and exec:) inside the bridge instead of forwarding them to the device.
+	// Nil forwards every service to the device.
+	ShellInterceptor *ShellInterceptor
 }
 
 // Server provides USB devices over TCP using a translating proxy.

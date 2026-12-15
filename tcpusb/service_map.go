@@ -2,20 +2,27 @@ package tcpusb
 
 import "sync"
 
+// serviceHandler is implemented by forwarded device services and bridge-local
+// intercepted services alike.
+type serviceHandler interface {
+	Handle(packet *Packet) error
+	End()
+}
+
 // serviceMap manages active services by their local ID.
 type serviceMap struct {
 	mu       sync.RWMutex
-	services map[uint32]*service
+	services map[uint32]serviceHandler
 	count    int
 }
 
 // newServiceMap creates a new service map.
 func newServiceMap() *serviceMap {
-	return &serviceMap{services: make(map[uint32]*service)}
+	return &serviceMap{services: make(map[uint32]serviceHandler)}
 }
 
 // Insert adds a service to the map.
-func (sm *serviceMap) Insert(localID uint32, svc *service) error {
+func (sm *serviceMap) Insert(localID uint32, svc serviceHandler) error {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
@@ -29,7 +36,7 @@ func (sm *serviceMap) Insert(localID uint32, svc *service) error {
 }
 
 // Get retrieves a service by its local ID.
-func (sm *serviceMap) Get(localID uint32) *service {
+func (sm *serviceMap) Get(localID uint32) serviceHandler {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 
@@ -37,7 +44,7 @@ func (sm *serviceMap) Get(localID uint32) *service {
 }
 
 // Remove removes a service from the map.
-func (sm *serviceMap) Remove(localID uint32) *service {
+func (sm *serviceMap) Remove(localID uint32) serviceHandler {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
@@ -64,6 +71,6 @@ func (sm *serviceMap) End() {
 	for _, svc := range sm.services {
 		svc.End()
 	}
-	sm.services = make(map[uint32]*service)
+	sm.services = make(map[uint32]serviceHandler)
 	sm.count = 0
 }

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/codeskyblue/go-adbkit/adb"
@@ -27,6 +28,16 @@ type Config struct {
 	// When nil, the local adb client key (~/.android/adbkey.pub) is loaded if
 	// present. Set it to an empty, non-nil slice to disable that behaviour.
 	KnownPublicKeys []string
+
+	// ConsolePort overrides the emulator console port used to serve
+	// intercepted `adb shell emu ...` commands. Zero derives the port from
+	// Serial when Serial is "emulator-<port>"; a negative value disables emu
+	// interception.
+	ConsolePort int
+
+	// EmulatorAuthTokenPath is the path to the emulator console auth token.
+	// Empty uses ~/.emulator_console_auth_token.
+	EmulatorAuthTokenPath string
 }
 
 // Bridge represents a USB-to-TCP bridge
@@ -123,11 +134,39 @@ func (b *Bridge) newServer() (*Server, error) {
 		Port: b.Config.ADBPort,
 	})
 	device := client.Device(adb.DeviceWithSerial(b.Serial))
-	server := NewServerWithOptions(device, b.Config.AuthHandler, ServerOptions{Serial: b.Serial})
+
+	opts := ServerOptions{Serial: b.Serial}
+	if port := b.emuConsolePort(); port > 0 {
+		interceptor := NewShellInterceptor()
+		interceptor.Register("emu", NewEmuConsoleHandler(EmuConsoleOptions{
+			Port:      port,
+			TokenPath: b.Config.EmulatorAuthTokenPath,
+		}))
+		opts.ShellInterceptor = interceptor
+	}
+
+	server := NewServerWithOptions(device, b.Config.AuthHandler, opts)
 
 	if err := server.SetKnownPublicKeys(b.knownPublicKeys()); err != nil {
 		return nil, fmt.Errorf("configure known public keys: %w", err)
 	}
 
 	return server, nil
+}
+
+// emuConsolePort returns the console port for the built-in emu handler, or 0
+// when emu interception is disabled or cannot be derived.
+func (b *Bridge) emuConsolePort() int {
+	if b.Config.ConsolePort != 0 {
+		return b.Config.ConsolePort
+	}
+	portStr, ok := strings.CutPrefix(b.Serial, "emulator-")
+	if !ok {
+		return 0
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 {
+		return 0
+	}
+	return port
 }
