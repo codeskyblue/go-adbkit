@@ -5,8 +5,10 @@ package tcpusb
 import (
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/codeskyblue/go-adbkit/adb"
@@ -27,6 +29,25 @@ type Config struct {
 	// When nil, the local adb client key (~/.android/adbkey.pub) is loaded if
 	// present. Set it to an empty, non-nil slice to disable that behaviour.
 	KnownPublicKeys []string
+
+	// ConsolePort overrides the emulator console port used to serve
+	// intercepted `adb shell emu ...` commands. Zero derives the port from
+	// Serial when Serial is "emulator-<port>"; a negative value disables emu
+	// interception.
+	//
+	// Automatic interception and an explicit ConsolePort are ignored when
+	// ADBHost points at a non-loopback ADB server unless ConsoleHost is set:
+	// the emulator console lives on the ADB server host, and a local auth
+	// token must not be sent to a remote host implicitly.
+	ConsolePort int
+
+	// ConsoleHost is the emulator console host for intercepted emu commands.
+	// Empty uses 127.0.0.1. Set it when ADBHost is not loopback.
+	ConsoleHost string
+
+	// EmulatorAuthTokenPath is the path to the emulator console auth token.
+	// Empty uses ~/.emulator_console_auth_token.
+	EmulatorAuthTokenPath string
 }
 
 // Bridge represents a USB-to-TCP bridge
@@ -123,11 +144,70 @@ func (b *Bridge) newServer() (*Server, error) {
 		Port: b.Config.ADBPort,
 	})
 	device := client.Device(adb.DeviceWithSerial(b.Serial))
-	server := NewServerWithOptions(device, b.Config.AuthHandler, ServerOptions{Serial: b.Serial})
+
+	opts := ServerOptions{Serial: b.Serial}
+	if port := b.emuConsolePort(); port > 0 {
+		interceptor := NewShellInterceptor()
+		interceptor.Register("emu", NewEmuConsoleHandler(EmuConsoleOptions{
+			Host:      b.Config.ConsoleHost,
+			Port:      port,
+			TokenPath: b.Config.EmulatorAuthTokenPath,
+		}))
+		opts.ShellInterceptor = interceptor
+	}
+
+	server := NewServerWithOptions(device, b.Config.AuthHandler, opts)
 
 	if err := server.SetKnownPublicKeys(b.knownPublicKeys()); err != nil {
 		return nil, fmt.Errorf("configure known public keys: %w", err)
 	}
 
 	return server, nil
+}
+
+// emuConsolePort returns the console port for the built-in emu handler, or 0
+// when emu interception is disabled or cannot be derived.
+func (b *Bridge) emuConsolePort() int {
+	if b.Config.ConsolePort < 0 {
+		return b.Config.ConsolePort
+	}
+	// The emulator console runs on the ADB server host. Without an explicit
+	// ConsoleHost, only infer it for a loopback ADB server; otherwise the
+	// bridge could connect to an unrelated local emulator and send it the
+	// local auth token.
+	if b.Config.ConsoleHost == "" && !isLoopbackHost(effectiveADBHost(b.Config.ADBHost)) {
+		return 0
+	}
+	if b.Config.ConsolePort > 0 {
+		return b.Config.ConsolePort
+	}
+	portStr, ok := strings.CutPrefix(b.Serial, "emulator-")
+	if !ok {
+		return 0
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 {
+		return 0
+	}
+	return port
+}
+
+func effectiveADBHost(host string) string {
+	host = strings.TrimSpace(host)
+	if host != "" {
+		return host
+	}
+	if env := strings.TrimSpace(os.Getenv("ANDROID_ADB_SERVER_HOST")); env != "" {
+		return env
+	}
+	return "127.0.0.1"
+}
+
+func isLoopbackHost(host string) bool {
+	host = strings.TrimSpace(host)
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
 }

@@ -47,6 +47,7 @@ type socket struct {
 	authorized       bool
 	handshakeDone    bool
 	deviceID         []byte
+	shellInterceptor *ShellInterceptor
 	handshakeTimeout time.Duration
 	writeTimeout     time.Duration
 	syncToken        *rollingCounter
@@ -83,6 +84,7 @@ func newSocket(device *adb.Device, conn net.Conn, authHandler AuthHandler, opts 
 		version:          1,
 		maxPayload:       4096,
 		deviceID:         deviceID,
+		shellInterceptor: opts.ShellInterceptor,
 		handshakeTimeout: opts.HandshakeTimeout,
 		writeTimeout:     opts.WriteTimeout,
 		syncToken:        newRollingCounter(UINT32_MAX),
@@ -381,7 +383,18 @@ func (s *socket) handleOpenPacket(packet *Packet) error {
 	serviceName := packet.Data[:len(packet.Data)-1] // Remove null terminator
 	slog.Info("Calling service", "name", string(serviceName))
 
-	svc := newService(s.device, localID, remoteID, s)
+	var svc serviceHandler
+	if s.shellInterceptor != nil {
+		if target, ok := parseShellService(string(serviceName)); ok {
+			if handler, args, ok := s.shellInterceptor.matchShell(target.command); ok {
+				slog.Debug("Intercepting shell command", "command", target.command, "v2", target.v2)
+				svc = newInterceptedService(s, localID, remoteID, target, args, handler)
+			}
+		}
+	}
+	if svc == nil {
+		svc = newService(s.device, localID, remoteID, s)
+	}
 	if err := s.services.Insert(localID, svc); err != nil {
 		return err
 	}

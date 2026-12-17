@@ -178,9 +178,18 @@ func main() {
 | `ADBPort int` | ADB 服务器端口 | 5037 |
 | `AuthHandler AuthHandler` | 自定义认证处理器 | `nil`（接受所有客户端） |
 | `KnownPublicKeys []string` | 预授权公钥（adbkey.pub 格式），签名匹配时直接放行 | 本机 `~/.android/adbkey.pub` |
+| `ConsolePort int` | 模拟器控制台端口；正数覆盖自动推导，负数禁用 `emu` 拦截 | `0`：从 `emulator-<port>` 序列号推导；无法推导时不拦截 |
+| `ConsoleHost string` | 拦截 `emu` 命令时连接的模拟器控制台地址 | 空字符串，使用 `127.0.0.1` |
+| `EmulatorAuthTokenPath string` | 模拟器控制台认证令牌文件路径；文件不存在时不发送认证命令 | 空字符串，使用 `~/.emulator_console_auth_token` |
 
 `KnownPublicKeys` 为 `nil` 时自动加载本机 ADB 公钥；显式设置为空切片可禁用该行为。
 通过 `AuthHandler` 接受的公钥会被记住，后续连接可直接用签名认证。
+
+`emu` 拦截默认行为：当序列号为 `emulator-<port>` 且 `ADBHost` 是本机回环地址时，Bridge 会自动拦截
+`shell:`、`shell,v2,...:` 和 `exec:` 中以 `emu` 开头的命令，转发到 `127.0.0.1:<port>` 的模拟器控制台
+（使用 `EmulatorAuthTokenPath` 指定的令牌）。把 `ConsolePort` 设为负数（如 `-1`）可完全禁用该自动拦截。
+当 `ADBHost` 指向远程 ADB 服务器时不会自动启用拦截，也不会隐式发送本机令牌；如需连接远程控制台，
+请同时显式设置 `ConsoleHost`（以及需要时的 `ConsolePort`、`EmulatorAuthTokenPath`）。
 
 `AuthHandler` 为 `nil`（默认）时不校验签名，直接接受首次连接，`adb connect` 立即返回成功。
 设置 `AuthHandler` 后进入严格模式：未知公钥第一次连接仍需要走一次公钥交换，
@@ -226,14 +235,21 @@ func main() {
 
 ### Server 调优
 
-需要调节超时或明确指定 serial 时,可以直接创建 `Server`:
+需要调节超时、明确指定 serial 或配置自定义 shell 拦截器时,可以直接创建 `Server`:
 
 ```go
+interceptor := tcpusb.NewShellInterceptor()
+interceptor.Register("greet", func(ctx context.Context, args string, out *tcpusb.ShellOutput) error {
+    _, err := out.Write([]byte("hello " + args + "\n"))
+    return err
+})
+
 server := tcpusb.NewServerWithOptions(device, authHandler, tcpusb.ServerOptions{
     Serial:           "device-serial",
     HandshakeTimeout: 10 * time.Second,
     WriteTimeout:     30 * time.Second,
     KeepAlivePeriod:  30 * time.Second,
+    ShellInterceptor: interceptor,
 })
 ```
 
@@ -243,6 +259,11 @@ server := tcpusb.NewServerWithOptions(device, authHandler, tcpusb.ServerOptions{
 | `HandshakeTimeout` | 客户端完成 CNXN/AUTH 握手的时限 | 10s |
 | `WriteTimeout` | 单次写给客户端的超时 | 30s |
 | `KeepAlivePeriod` | TCP keepalive 周期,用于发现半开连接 | 30s |
+| `ShellInterceptor` | 本地处理匹配的 `shell:`、`shell,v2,...:` 和 `exec:` 命令；未匹配命令仍转发到设备 | `nil`，全部转发到设备 |
+
+`ShellHandler` 收到的 `args` 是命令名之后的原始命令行，保留客户端发送的引号和反斜杠，
+由处理函数决定如何序列化。`Bridge` 在启用模拟器控制台时自动注册 `emu` 处理器；自定义处理器可通过上面的
+`ServerOptions.ShellInterceptor` 配置（或用 `NewEmuConsoleHandler` / `NewShellInterceptor` 自行组装）。
 
 行为说明:
 

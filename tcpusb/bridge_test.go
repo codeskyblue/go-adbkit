@@ -541,6 +541,91 @@ func TestBridgeStartWithServer(t *testing.T) {
 	}
 }
 
+func TestBridgeEmuConsolePort(t *testing.T) {
+	tests := []struct {
+		name        string
+		serial      string
+		adbHost     string
+		consoleHost string
+		consolePort int
+		want        int
+	}{
+		{name: "derive from emulator serial", serial: "emulator-5554", want: 5554},
+		{name: "non emulator serial", serial: "physical-serial", want: 0},
+		{name: "invalid emulator serial", serial: "emulator-abc", want: 0},
+		{name: "explicit override", serial: "physical-serial", consolePort: 5580, want: 5580},
+		{name: "explicit disable", serial: "emulator-5554", consolePort: -1, want: -1},
+		{name: "remote adb host disables auto interception", serial: "emulator-5554", adbHost: "10.0.0.5", want: 0},
+		{name: "remote adb host ignores port without console host", serial: "emulator-5554", adbHost: "10.0.0.5", consolePort: 5580, want: 0},
+		{name: "remote adb host with console host", serial: "emulator-5554", adbHost: "10.0.0.5", consoleHost: "10.0.0.5", want: 5554},
+		{name: "remote adb host with console host and port", serial: "physical-serial", adbHost: "10.0.0.5", consoleHost: "10.0.0.5", consolePort: 5580, want: 5580},
+		{name: "localhost adb host", serial: "emulator-5554", adbHost: "localhost", want: 5554},
+		{name: "ipv6 loopback adb host", serial: "emulator-5554", adbHost: "::1", want: 5554},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			bridge := NewBridge(tc.serial)
+			bridge.Config.ConsolePort = tc.consolePort
+			bridge.Config.ConsoleHost = tc.consoleHost
+			if tc.adbHost != "" {
+				bridge.Config.ADBHost = tc.adbHost
+			}
+			if got := bridge.emuConsolePort(); got != tc.want {
+				t.Fatalf("emuConsolePort() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBridgeNewServerConfiguresEmuInterceptor(t *testing.T) {
+	bridge := NewBridge("emulator-5554")
+	bridge.Config.KnownPublicKeys = []string{}
+
+	srv, err := bridge.newServer()
+	if err != nil {
+		t.Fatalf("newServer() error = %v", err)
+	}
+	if srv.opts.ShellInterceptor == nil {
+		t.Fatal("emulator serial should configure a shell interceptor")
+	}
+	if _, ok := srv.opts.ShellInterceptor.lookup("emu"); !ok {
+		t.Fatal("emu handler was not registered")
+	}
+
+	bridge = NewBridge("physical-serial")
+	bridge.Config.KnownPublicKeys = []string{}
+	srv, err = bridge.newServer()
+	if err != nil {
+		t.Fatalf("newServer() error = %v", err)
+	}
+	if srv.opts.ShellInterceptor != nil {
+		t.Fatal("non-emulator serial should not configure a shell interceptor")
+	}
+
+	bridge = NewBridge("physical-serial")
+	bridge.Config.KnownPublicKeys = []string{}
+	bridge.Config.ConsolePort = 5580
+	srv, err = bridge.newServer()
+	if err != nil {
+		t.Fatalf("newServer() error = %v", err)
+	}
+	if srv.opts.ShellInterceptor == nil {
+		t.Fatal("explicit console port should configure a shell interceptor")
+	}
+
+	bridge = NewBridge("emulator-5554")
+	bridge.Config.KnownPublicKeys = []string{}
+	bridge.Config.ADBHost = "192.168.1.100"
+	srv, err = bridge.newServer()
+	if err != nil {
+		t.Fatalf("newServer() error = %v", err)
+	}
+	if srv.opts.ShellInterceptor != nil {
+		t.Fatal("remote ADB host must not auto-enable emu interception")
+	}
+}
+
 func TestBridgeNewServerInvalidKey(t *testing.T) {
 	bridge := NewBridge("serial")
 	bridge.Config.KnownPublicKeys = []string{"not-a-valid-public-key"}
