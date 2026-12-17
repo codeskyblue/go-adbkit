@@ -545,6 +545,8 @@ func TestBridgeEmuConsolePort(t *testing.T) {
 	tests := []struct {
 		name        string
 		serial      string
+		adbHost     string
+		consoleHost string
 		consolePort int
 		want        int
 	}{
@@ -553,12 +555,22 @@ func TestBridgeEmuConsolePort(t *testing.T) {
 		{name: "invalid emulator serial", serial: "emulator-abc", want: 0},
 		{name: "explicit override", serial: "physical-serial", consolePort: 5580, want: 5580},
 		{name: "explicit disable", serial: "emulator-5554", consolePort: -1, want: -1},
+		{name: "remote adb host disables auto interception", serial: "emulator-5554", adbHost: "10.0.0.5", want: 0},
+		{name: "remote adb host ignores port without console host", serial: "emulator-5554", adbHost: "10.0.0.5", consolePort: 5580, want: 0},
+		{name: "remote adb host with console host", serial: "emulator-5554", adbHost: "10.0.0.5", consoleHost: "10.0.0.5", want: 5554},
+		{name: "remote adb host with console host and port", serial: "physical-serial", adbHost: "10.0.0.5", consoleHost: "10.0.0.5", consolePort: 5580, want: 5580},
+		{name: "localhost adb host", serial: "emulator-5554", adbHost: "localhost", want: 5554},
+		{name: "ipv6 loopback adb host", serial: "emulator-5554", adbHost: "::1", want: 5554},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			bridge := NewBridge(tc.serial)
 			bridge.Config.ConsolePort = tc.consolePort
+			bridge.Config.ConsoleHost = tc.consoleHost
+			if tc.adbHost != "" {
+				bridge.Config.ADBHost = tc.adbHost
+			}
 			if got := bridge.emuConsolePort(); got != tc.want {
 				t.Fatalf("emuConsolePort() = %d, want %d", got, tc.want)
 			}
@@ -600,6 +612,17 @@ func TestBridgeNewServerConfiguresEmuInterceptor(t *testing.T) {
 	}
 	if srv.opts.ShellInterceptor == nil {
 		t.Fatal("explicit console port should configure a shell interceptor")
+	}
+
+	bridge = NewBridge("emulator-5554")
+	bridge.Config.KnownPublicKeys = []string{}
+	bridge.Config.ADBHost = "192.168.1.100"
+	srv, err = bridge.newServer()
+	if err != nil {
+		t.Fatalf("newServer() error = %v", err)
+	}
+	if srv.opts.ShellInterceptor != nil {
+		t.Fatal("remote ADB host must not auto-enable emu interception")
 	}
 }
 

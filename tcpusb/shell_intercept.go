@@ -17,8 +17,9 @@ const (
 )
 
 // ShellHandler runs a shell command intercepted by the bridge instead of
-// forwarding it to the device. args is the command line after the command
-// name (for example "geo fix 1 2" for "emu geo fix 1 2").
+// forwarding it to the device. args is the raw command line after the command
+// name, with the client's quoting and escaping preserved (for example
+// "sms send 123 'hello world'" for "emu sms send 123 'hello world'").
 //
 // Handlers write standard output with Write and standard error with
 // WriteStderr, and may set an exit code with SetExitCode. For legacy shell
@@ -86,7 +87,7 @@ func (i *ShellInterceptor) matchShell(command string) (ShellHandler, string, boo
 	if !ok {
 		return nil, "", false
 	}
-	return handler, unquoteShellArgs(strings.TrimSpace(rest)), true
+	return handler, strings.TrimSpace(rest), true
 }
 
 // shellTarget is a parsed shell-like ADB service request.
@@ -121,51 +122,6 @@ func parseShellService(serviceName string) (shellTarget, bool) {
 	default:
 		return shellTarget{}, false
 	}
-}
-
-// unquoteShellArgs reverses the quoting/escaping an adb client applies to
-// arguments before sending them to the device shell. For an unquoted command
-// string it returns the input unchanged.
-func unquoteShellArgs(s string) string {
-	if !strings.ContainsAny(s, `\'"`) {
-		return s
-	}
-
-	var b strings.Builder
-	b.Grow(len(s))
-	var quote rune
-	escaped := false
-	for _, r := range s {
-		if escaped {
-			b.WriteRune(r)
-			escaped = false
-			continue
-		}
-		if quote != 0 {
-			if r == quote {
-				quote = 0
-				continue
-			}
-			if quote == '"' && r == '\\' {
-				escaped = true
-				continue
-			}
-			b.WriteRune(r)
-			continue
-		}
-		switch r {
-		case '\\':
-			escaped = true
-		case '\'', '"':
-			quote = r
-		default:
-			b.WriteRune(r)
-		}
-	}
-	if escaped {
-		b.WriteByte('\\')
-	}
-	return b.String()
 }
 
 // ShellOutput collects the output of an intercepted shell command and encodes

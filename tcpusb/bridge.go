@@ -5,6 +5,7 @@ package tcpusb
 import (
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -33,7 +34,16 @@ type Config struct {
 	// intercepted `adb shell emu ...` commands. Zero derives the port from
 	// Serial when Serial is "emulator-<port>"; a negative value disables emu
 	// interception.
+	//
+	// Automatic interception and an explicit ConsolePort are ignored when
+	// ADBHost points at a non-loopback ADB server unless ConsoleHost is set:
+	// the emulator console lives on the ADB server host, and a local auth
+	// token must not be sent to a remote host implicitly.
 	ConsolePort int
+
+	// ConsoleHost is the emulator console host for intercepted emu commands.
+	// Empty uses 127.0.0.1. Set it when ADBHost is not loopback.
+	ConsoleHost string
 
 	// EmulatorAuthTokenPath is the path to the emulator console auth token.
 	// Empty uses ~/.emulator_console_auth_token.
@@ -139,6 +149,7 @@ func (b *Bridge) newServer() (*Server, error) {
 	if port := b.emuConsolePort(); port > 0 {
 		interceptor := NewShellInterceptor()
 		interceptor.Register("emu", NewEmuConsoleHandler(EmuConsoleOptions{
+			Host:      b.Config.ConsoleHost,
 			Port:      port,
 			TokenPath: b.Config.EmulatorAuthTokenPath,
 		}))
@@ -157,7 +168,17 @@ func (b *Bridge) newServer() (*Server, error) {
 // emuConsolePort returns the console port for the built-in emu handler, or 0
 // when emu interception is disabled or cannot be derived.
 func (b *Bridge) emuConsolePort() int {
-	if b.Config.ConsolePort != 0 {
+	if b.Config.ConsolePort < 0 {
+		return b.Config.ConsolePort
+	}
+	// The emulator console runs on the ADB server host. Without an explicit
+	// ConsoleHost, only infer it for a loopback ADB server; otherwise the
+	// bridge could connect to an unrelated local emulator and send it the
+	// local auth token.
+	if b.Config.ConsoleHost == "" && !isLoopbackHost(effectiveADBHost(b.Config.ADBHost)) {
+		return 0
+	}
+	if b.Config.ConsolePort > 0 {
 		return b.Config.ConsolePort
 	}
 	portStr, ok := strings.CutPrefix(b.Serial, "emulator-")
@@ -169,4 +190,24 @@ func (b *Bridge) emuConsolePort() int {
 		return 0
 	}
 	return port
+}
+
+func effectiveADBHost(host string) string {
+	host = strings.TrimSpace(host)
+	if host != "" {
+		return host
+	}
+	if env := strings.TrimSpace(os.Getenv("ANDROID_ADB_SERVER_HOST")); env != "" {
+		return env
+	}
+	return "127.0.0.1"
+}
+
+func isLoopbackHost(host string) bool {
+	host = strings.TrimSpace(host)
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
 }

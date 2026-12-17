@@ -142,6 +142,56 @@ session.CloseStdin()
 exitCode, err := session.Wait()
 ```
 
+### TCP-USB Bridge
+
+The `tcpusb` package exposes a USB device from a local adb server to remote
+clients over `adb connect`.
+
+```go
+bridge := tcpusb.NewBridge("emulator-5554")
+bridge.Config.Port = 6174
+// Optional: point at a remote adb server.
+// bridge.Config.ADBHost = "192.168.1.100"
+
+server, err := bridge.StartWithServer()
+if err != nil {
+    log.Fatal(err)
+}
+defer server.Close()
+```
+
+`Config` options related to shell interception:
+
+- `ConsolePort int` — emulator console port. `0` derives it from an
+  `emulator-<port>` serial; a positive value overrides it; a negative value
+  (for example `-1`) disables automatic `emu` interception.
+- `ConsoleHost string` — emulator console host. Empty uses `127.0.0.1`.
+- `EmulatorAuthTokenPath string` — emulator console auth token file. Empty uses
+  `~/.emulator_console_auth_token`.
+
+By default, when the serial is `emulator-<port>` and `ADBHost` is a loopback
+address, the bridge intercepts `shell:`, `shell,v2,...:` and `exec:` commands
+starting with `emu` and forwards them to the emulator console instead of the
+device shell. When `ADBHost` is not loopback, automatic interception is skipped
+unless `ConsoleHost` is set, so the local auth token is never sent to
+a remote host implicitly.
+
+For custom interception, use `NewShellInterceptor` with `Register` and
+`ServerOptions.ShellInterceptor` (or `NewEmuConsoleHandler`). Handler callbacks
+receive the raw command line after the command name: quoting and backslashes are
+preserved, and the handler decides how to serialize them.
+
+```go
+interceptor := tcpusb.NewShellInterceptor()
+interceptor.Register("greet", func(ctx context.Context, args string, out *tcpusb.ShellOutput) error {
+    _, err := out.Write([]byte("hello " + args + "\n"))
+    return err
+})
+```
+
+See [docs/USAGE.md](docs/USAGE.md) for the full bridge configuration and server
+options.
+
 ### File Operations
 
 ```go

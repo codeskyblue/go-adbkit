@@ -253,11 +253,11 @@ func TestShellInterceptorCommandMatching(t *testing.T) {
 	}
 
 	_, args, _ := i.matchShell(`emu sms send 123 'hello world'`)
-	if args != "sms send 123 hello world" {
-		t.Fatalf("unquoted args = %q", args)
+	if args != `sms send 123 'hello world'` {
+		t.Fatalf("quoted args = %q", args)
 	}
 	_, args, _ = i.matchShell(`emu sms send 123 hello\ world`)
-	if args != "sms send 123 hello world" {
+	if args != `sms send 123 hello\ world` {
 		t.Fatalf("backslash-escaped args = %q", args)
 	}
 	if called != 0 {
@@ -346,6 +346,27 @@ func TestShellInterceptLegacyEmu(t *testing.T) {
 		t.Fatalf("auth tokens = %v, want [secret-token]", auths)
 	}
 	if len(commands) != 1 || commands[0] != "geo fix 116.4 39.9" {
+		t.Fatalf("console commands = %v", commands)
+	}
+}
+
+func TestShellInterceptPreservesQuotedArgs(t *testing.T) {
+	fc := startFakeConsole(t, "", func(command string) string {
+		return "OK\r\n"
+	})
+	interceptor := NewShellInterceptor()
+	interceptor.Register("emu", NewEmuConsoleHandler(EmuConsoleOptions{Port: fc.port()}))
+
+	fake := startFakeADB(t, fakeADBOptions{serial: "emulator-5554"})
+	c := dialBridge(t, startInterceptServer(t, fake, interceptor))
+	c.handshake()
+
+	deviceID := c.open(`shell:emu sms send 123 'hello world'`)
+	if got := string(readServiceOutput(t, c, deviceID)); got != "OK\n" {
+		t.Fatalf("output = %q", got)
+	}
+	_, commands := fc.snapshot()
+	if len(commands) != 1 || commands[0] != `sms send 123 'hello world'` {
 		t.Fatalf("console commands = %v", commands)
 	}
 }
