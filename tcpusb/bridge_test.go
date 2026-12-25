@@ -1,6 +1,7 @@
 package tcpusb
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -44,6 +45,87 @@ func TestAuthTrustsSignatureByDefault(t *testing.T) {
 	// is what keeps `adb connect` from reporting "failed to authenticate".
 	if p := c.mustRead(); p.Command != A_CNXN {
 		t.Fatalf("expected CNXN right after signature, got %s", p.String())
+	}
+}
+
+func TestHandshakeAdvertisesMaxPayload(t *testing.T) {
+	fake := startFakeADB(t, fakeADBOptions{serial: "test-serial"})
+
+	tests := []struct {
+		name   string
+		option uint32
+		want   uint32
+	}{
+		// Modern adb advertises 1 MiB. Accepting it keeps the number of
+		// WRTE/OKAY round trips low on links with latency.
+		{"default", 0, maxPacketDataSize},
+		{"configured", 150000, 150000},
+		{"below-floor", 100, defaultMaxPayload},
+		// Never negotiate above what PacketReader will accept.
+		{"above-max", 8 << 20, maxPacketDataSize},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, addr := startServer(t, fake, &ServerOptions{
+				Serial:     "test-serial",
+				MaxPayload: tc.option,
+			})
+
+			c := dialBridge(t, addr)
+			p := c.handshakeWithMax(1 << 20)
+			if p.Arg1 != tc.want {
+				t.Fatalf("advertised max payload = %d, want %d", p.Arg1, tc.want)
+			}
+		})
+	}
+}
+
+func TestForwardFromDeviceHonoursClientMaxPayload(t *testing.T) {
+	const (
+		clientMax = 200000
+		total     = 3 << 20
+	)
+
+	payload := make([]byte, total)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+
+	fake := startFakeADB(t, fakeADBOptions{
+		serial: "test-serial",
+		onService: func(_ string, conn net.Conn) {
+			_, _ = conn.Write(payload)
+		},
+	})
+	_, addr := startServer(t, fake, &ServerOptions{Serial: "test-serial"})
+
+	c := dialBridge(t, addr)
+	c.handshakeWithMax(clientMax)
+
+	deviceID := c.open("shell:cat")
+	received := make([]byte, 0, total)
+	var largest int
+	for len(received) < total {
+		p := c.mustRead()
+		if p.Command != A_WRTE {
+			t.Fatalf("expected WRTE, got %s", p.String())
+		}
+		if len(p.Data) > clientMax {
+			t.Fatalf("WRTE payload %d exceeds the client's advertised max %d", len(p.Data), clientMax)
+		}
+		if len(p.Data) > largest {
+			largest = len(p.Data)
+		}
+		received = append(received, p.Data...)
+		c.ack(c.nextID, deviceID)
+	}
+
+	if !bytes.Equal(received, payload) {
+		t.Fatal("forwarded payload differs from device output")
+	}
+	if largest != clientMax {
+		t.Fatalf("largest WRTE = %d, want %d (read buffer never reached the negotiated limit)", largest, clientMax)
 	}
 }
 

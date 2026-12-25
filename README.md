@@ -192,6 +192,20 @@ interceptor.Register("greet", func(ctx context.Context, args string, out *tcpusb
 See [docs/USAGE.md](docs/USAGE.md) for the full bridge configuration and server
 options.
 
+Bulk transfers are bounded by ADB's stop-and-wait window: every `A_WRTE` waits
+for an `A_OKAY`, so throughput on a high-latency link is roughly
+`maxPayload / RTT`. The bridge negotiates up to 1 MiB (modern adb's maximum) and
+grows each service's read buffer as bulk data flows. Lower the cap with
+`ServerOptions.MaxPayload` when a smaller per-service buffer matters more than
+throughput:
+
+```go
+server := tcpusb.NewServerWithOptions(device, authHandler, tcpusb.ServerOptions{
+    Serial:     "emulator-5554",
+    MaxPayload: 65535,
+})
+```
+
 ### File Operations
 
 ```go

@@ -212,7 +212,17 @@ func (s *service) handleClosePacket(packet *Packet) error {
 func (s *service) forwardFromDevice() {
 	defer s.End()
 
-	buffer := make([]byte, 65536)
+	maxPayload := s.socket.MaxPayload()
+	if maxPayload == 0 {
+		return
+	}
+
+	// ADB is stop-and-wait: each WRTE needs an OKAY round trip, so the chunk
+	// size sets the throughput ceiling on a link with latency. Start at the
+	// old 64 KiB and grow towards the negotiated payload as bulk data flows,
+	// so short-lived services don't each reserve a megabyte.
+	buffer := make([]byte, min(maxPayload, 64*1024))
+	grow := false
 	for {
 		s.mu.Lock()
 		// Flow control: wait for the client to acknowledge the previous WRTE
@@ -225,19 +235,21 @@ func (s *service) forwardFromDevice() {
 			return
 		}
 
-		maxPayload := s.socket.MaxPayload()
-		if maxPayload > uint32(len(buffer)) {
-			maxPayload = uint32(len(buffer))
-		}
-		if maxPayload == 0 {
-			s.mu.Unlock()
-			return
-		}
-
 		transport := s.transport
 		s.mu.Unlock()
 
-		n, err := transport.Read(buffer[:maxPayload])
+		// Grow between reads: a previous read that filled the buffer means the
+		// device still has data queued. Growing here (rather than right after
+		// the send) avoids one needless allocation when a transfer happens to
+		// end exactly on a buffer boundary.
+		if grow {
+			grow = false
+			if uint32(len(buffer)) < maxPayload {
+				buffer = make([]byte, min(maxPayload, uint32(len(buffer))*2))
+			}
+		}
+
+		n, err := transport.Read(buffer)
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
 				slog.Debug("Transport read error", "error", err)
@@ -255,16 +267,18 @@ func (s *service) forwardFromDevice() {
 			return
 		}
 
-		slog.Debug("O:A_WRTE")
-		chunk := make([]byte, n)
-		copy(chunk, buffer[:n])
-		writePacket := Assemble(A_WRTE, s.localID, s.remoteID, chunk)
+		// Assemble copies the payload, so the read buffer can be reused for
+		// the next chunk.
+		writePacket := Assemble(A_WRTE, s.localID, s.remoteID, buffer[:n])
 		if err := s.socket.Write(writePacket); err != nil {
 			s.mu.Unlock()
 			return
 		}
 		s.needAck = true
 		s.mu.Unlock()
+
+		slog.Debug("O:A_WRTE", "length", n)
+		grow = n == len(buffer) && uint32(len(buffer)) < maxPayload
 	}
 }
 
