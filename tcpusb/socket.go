@@ -43,29 +43,28 @@ const defaultMaxPayload = 4096
 
 // socket represents a connection from an ADB client.
 type socket struct {
-	device               *adb.Device
-	conn                 net.Conn
-	authHandler          AuthHandler
-	knownKeys            *keyStore
-	reader               *PacketReader
-	version              uint32
-	maxPayload           uint32 // largest payload the client can receive
-	maxPayloadLimit      uint32 // configured cap for both directions
-	advertisedMaxPayload uint32 // largest payload this bridge can receive
-	authorized           bool
-	handshakeDone        bool
-	deviceID             []byte
-	shellInterceptor     *ShellInterceptor
-	handshakeTimeout     time.Duration
-	writeTimeout         time.Duration
-	syncToken            *rollingCounter
-	remoteID             *rollingCounter
-	services             *serviceMap
-	token                []byte
-	signature            []byte
-	ended                bool
-	mu                   sync.Mutex
-	writeMu              sync.Mutex
+	device           *adb.Device
+	conn             net.Conn
+	authHandler      AuthHandler
+	knownKeys        *keyStore
+	reader           *PacketReader
+	version          uint32
+	maxPayload       uint32 // largest payload the client can receive
+	maxPayloadLimit  uint32 // configured cap, advertised to clients
+	authorized       bool
+	handshakeDone    bool
+	deviceID         []byte
+	shellInterceptor *ShellInterceptor
+	handshakeTimeout time.Duration
+	writeTimeout     time.Duration
+	syncToken        *rollingCounter
+	remoteID         *rollingCounter
+	services         *serviceMap
+	token            []byte
+	signature        []byte
+	ended            bool
+	mu               sync.Mutex
+	writeMu          sync.Mutex
 }
 
 // newSocket creates a socket from a client connection.
@@ -94,22 +93,21 @@ func newSocket(device *adb.Device, conn net.Conn, authHandler AuthHandler, opts 
 	payloadLimit = max(payloadLimit, defaultMaxPayload)
 
 	s := &socket{
-		device:               device,
-		conn:                 conn,
-		authHandler:          authHandler,
-		knownKeys:            knownKeys,
-		reader:               NewPacketReader(conn),
-		version:              1,
-		maxPayload:           defaultMaxPayload,
-		maxPayloadLimit:      payloadLimit,
-		advertisedMaxPayload: payloadLimit,
-		deviceID:             deviceID,
-		shellInterceptor:     opts.ShellInterceptor,
-		handshakeTimeout:     opts.HandshakeTimeout,
-		writeTimeout:         opts.WriteTimeout,
-		syncToken:            newRollingCounter(UINT32_MAX),
-		remoteID:             newRollingCounter(UINT32_MAX),
-		services:             newServiceMap(),
+		device:           device,
+		conn:             conn,
+		authHandler:      authHandler,
+		knownKeys:        knownKeys,
+		reader:           NewPacketReader(conn),
+		version:          1,
+		maxPayload:       defaultMaxPayload,
+		maxPayloadLimit:  payloadLimit,
+		deviceID:         deviceID,
+		shellInterceptor: opts.ShellInterceptor,
+		handshakeTimeout: opts.HandshakeTimeout,
+		writeTimeout:     opts.WriteTimeout,
+		syncToken:        newRollingCounter(UINT32_MAX),
+		remoteID:         newRollingCounter(UINT32_MAX),
+		services:         newServiceMap(),
 	}
 
 	if tcpConn, ok := conn.(*net.TCPConn); ok {
@@ -255,7 +253,14 @@ func (s *socket) handleConnectionPacket(packet *Packet) error {
 	// enforces) without exceeding the configured limit.
 	s.mu.Lock()
 	s.maxPayload = min(packet.Arg1, s.maxPayloadLimit)
+	limit := s.maxPayloadLimit
+	outgoing := s.maxPayload
 	s.mu.Unlock()
+
+	if packet.Arg1 == 0 {
+		slog.Warn("Client advertised zero max payload; device output cannot be forwarded")
+	}
+	slog.Debug("Negotiated max payload", "client", packet.Arg1, "bridge", limit, "outgoing", outgoing)
 
 	token := make([]byte, TOKEN_LENGTH)
 	if _, err := rand.Read(token); err != nil {
@@ -373,7 +378,7 @@ func (s *socket) sendCNXN() error {
 	}
 	s.handshakeDone = true
 	version := s.version
-	maxPayload := s.advertisedMaxPayload
+	maxPayload := s.maxPayloadLimit
 	deviceID := s.deviceID
 	s.mu.Unlock()
 

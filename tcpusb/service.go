@@ -209,6 +209,15 @@ func (s *service) handleClosePacket(packet *Packet) error {
 	return nil
 }
 
+// nextPayloadSize returns the read buffer size to use after a full read. It
+// doubles the current size, never exceeding the negotiated payload.
+func nextPayloadSize(current, maximum uint32) uint32 {
+	if current >= maximum {
+		return current
+	}
+	return min(maximum, current*2)
+}
+
 func (s *service) forwardFromDevice() {
 	defer s.End()
 
@@ -244,9 +253,7 @@ func (s *service) forwardFromDevice() {
 		// end exactly on a buffer boundary.
 		if grow {
 			grow = false
-			if uint32(len(buffer)) < maxPayload {
-				buffer = make([]byte, min(maxPayload, uint32(len(buffer))*2))
-			}
+			buffer = make([]byte, nextPayloadSize(uint32(len(buffer)), maxPayload))
 		}
 
 		n, err := transport.Read(buffer)
