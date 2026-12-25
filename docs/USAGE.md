@@ -259,7 +259,7 @@ server := tcpusb.NewServerWithOptions(device, authHandler, tcpusb.ServerOptions{
 | `HandshakeTimeout` | 客户端完成 CNXN/AUTH 握手的时限 | 10s |
 | `WriteTimeout` | 单次写给客户端的超时 | 30s |
 | `KeepAlivePeriod` | TCP keepalive 周期,用于发现半开连接 | 30s |
-| `MaxPayload` | 协商的 ADB 包载荷上限(双向),限制单服务缓冲;低于 4096 按 4096 处理,0 表示 1 MiB | 1 MiB |
+| `MaxPayload` | 协商并广告给客户端的包载荷上限，同时限制 bridge→client 的转发块大小；低于 4096 按 4096 处理，0 表示 1 MiB（客户端越界包仍按 1 MiB 上限接收） | 1 MiB |
 | `ShellInterceptor` | 本地处理匹配的 `shell:`、`shell,v2,...:` 和 `exec:` 命令；未匹配命令仍转发到设备 | `nil`，全部转发到设备 |
 
 `ShellHandler` 收到的 `args` 是命令名之后的原始命令行，保留客户端发送的引号和反斜杠，
@@ -369,13 +369,17 @@ TCP 客户端 (adb) <-> Socket <-> Service <-> ADB 服务器 <-> USB 设备
 
 1. **高延迟链路吞吐**: ADB 是停等式流控，每发送一个 `WRTE` 都要等待对端 `OKAY`，因此单连接吞吐
    约为 `maxPayload / RTT`。bridge 按客户端广告值协商 `maxPayload`（最高 1 MiB，旧版本上限定为
-   65535 字节），并按需把设备→客户端的读缓冲从 64 KiB 增长到该上限。本机模拟 50ms RTT 时，
-   1.39MB 的 `adb pull` 从约 1.8s 降到约 0.47s；远程实测旧版约 2.6s。
+   65535 字节），并按需把设备→客户端的读缓冲从 64 KiB 增长到该上限。本机用单向 25ms 的延迟代理
+   模拟高延迟链路（实际往返约 80–100ms）时，1.39MB 的 `adb pull` 从约 1.8s 降到约 0.5s；
+   远程实测旧版约 2.6s。
 2. **限制单服务内存**: 默认上限为 1 MiB，一个正在传输的服务峰值占用约 2 MiB（读缓冲 + 待发送
    数据包）。内存敏感时可设置 `ServerOptions.MaxPayload`（例如 65535）换回较小的缓冲，代价是
-   高延迟链路上需要更多往返。
-3. **并发连接**: 服务器可以处理多个并发连接
-4. **网络延迟**: 高延迟网络上单连接吞吐仍受 RTT 限制，ADB 协议本身没有批量确认机制
+   高延迟链路上需要更多往返。该选项限制 bridge→client 的转发块大小，不校验客户端发来的越界包
+   （仍按协议上限 1 MiB 接收）。
+3. **交互延迟**: 大块转发占用整条连接的写锁，同一连接上的其他 service 可能短暂排队；更在意
+   交互延迟时可降低 `ServerOptions.MaxPayload`。
+4. **并发连接**: 服务器可以处理多个并发连接
+5. **网络延迟**: 高延迟网络上单连接吞吐仍受 RTT 限制，ADB 协议本身没有批量确认机制
 
 ## 安全建议
 

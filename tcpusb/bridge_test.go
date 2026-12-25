@@ -81,51 +81,73 @@ func TestHandshakeAdvertisesMaxPayload(t *testing.T) {
 	}
 }
 
-func TestForwardFromDeviceHonoursClientMaxPayload(t *testing.T) {
-	const (
-		clientMax = 200000
-		total     = 3 << 20
-	)
+func TestForwardFromDeviceHonoursMaxPayload(t *testing.T) {
+	const total = 3 << 20
 
 	payload := make([]byte, total)
 	for i := range payload {
 		payload[i] = byte(i % 251)
 	}
 
-	fake := startFakeADB(t, fakeADBOptions{
-		serial: "test-serial",
-		onService: func(_ string, conn net.Conn) {
-			_, _ = conn.Write(payload)
-		},
-	})
-	_, addr := startServer(t, fake, &ServerOptions{Serial: "test-serial"})
-
-	c := dialBridge(t, addr)
-	c.handshakeWithMax(clientMax)
-
-	deviceID := c.open("shell:cat")
-	received := make([]byte, 0, total)
-	var largest int
-	for len(received) < total {
-		p := c.mustRead()
-		if p.Command != A_WRTE {
-			t.Fatalf("expected WRTE, got %s", p.String())
-		}
-		if len(p.Data) > clientMax {
-			t.Fatalf("WRTE payload %d exceeds the client's advertised max %d", len(p.Data), clientMax)
-		}
-		if len(p.Data) > largest {
-			largest = len(p.Data)
-		}
-		received = append(received, p.Data...)
-		c.ack(c.nextID, deviceID)
+	tests := []struct {
+		name        string
+		option      uint32
+		clientMax   uint32
+		wantCeiling uint32
+		wantGrowth  bool
+	}{
+		// The bridge grows its read buffer up to the client's advertised max.
+		{"client-cap", 0, 200000, 200000, true},
+		// The configured cap binds even when the client allows more.
+		{"server-cap", 65535, 1 << 20, 65535, false},
+		// Never send more than a small client accepts.
+		{"client-below-default", 0, 4096, 4096, false},
 	}
 
-	if !bytes.Equal(received, payload) {
-		t.Fatal("forwarded payload differs from device output")
-	}
-	if largest != clientMax {
-		t.Fatalf("largest WRTE = %d, want %d (read buffer never reached the negotiated limit)", largest, clientMax)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := startFakeADB(t, fakeADBOptions{
+				serial: "test-serial",
+				onService: func(_ string, conn net.Conn) {
+					_, _ = conn.Write(payload)
+				},
+			})
+			_, addr := startServer(t, fake, &ServerOptions{
+				Serial:     "test-serial",
+				MaxPayload: tc.option,
+			})
+
+			c := dialBridge(t, addr)
+			c.handshakeWithMax(tc.clientMax)
+
+			deviceID := c.open("shell:cat")
+			received := make([]byte, 0, total)
+			var largest int
+			for len(received) < total {
+				p := c.mustRead()
+				if p.Command != A_WRTE {
+					t.Fatalf("expected WRTE, got %s", p.String())
+				}
+				if len(p.Data) > int(tc.wantCeiling) {
+					t.Fatalf("WRTE payload %d exceeds the negotiated ceiling %d", len(p.Data), tc.wantCeiling)
+				}
+				if len(p.Data) > largest {
+					largest = len(p.Data)
+				}
+				received = append(received, p.Data...)
+				c.ack(c.nextID, deviceID)
+			}
+
+			if !bytes.Equal(received, payload) {
+				t.Fatal("forwarded payload differs from device output")
+			}
+			// A full read past the initial 64 KiB buffer proves the growth
+			// path runs. Requiring the exact ceiling would depend on TCP read
+			// sizes rather than on bridge behaviour.
+			if tc.wantGrowth && largest <= 64*1024 {
+				t.Fatalf("read buffer never grew past the initial 64 KiB (largest WRTE = %d)", largest)
+			}
+		})
 	}
 }
 
