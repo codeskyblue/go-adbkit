@@ -15,6 +15,8 @@ import (
 
 const (
 	UINT32_MAX = 0xFFFFFFFF
+	// Deprecated: payload negotiation is capped at maxPacketDataSize. Kept for
+	// API compatibility.
 	UINT16_MAX = 0xFFFF
 
 	AUTH_TOKEN        = 1
@@ -35,29 +37,35 @@ var errSocketEnded = errors.New("socket ended")
 // actually authorize clients.
 type AuthHandler func(publicKey []byte) error
 
+// defaultMaxPayload is the payload size used before the first CNXN exchange. It
+// is also the floor for the configured ServerOptions.MaxPayload limit.
+const defaultMaxPayload = 4096
+
 // socket represents a connection from an ADB client.
 type socket struct {
-	device           *adb.Device
-	conn             net.Conn
-	authHandler      AuthHandler
-	knownKeys        *keyStore
-	reader           *PacketReader
-	version          uint32
-	maxPayload       uint32
-	authorized       bool
-	handshakeDone    bool
-	deviceID         []byte
-	shellInterceptor *ShellInterceptor
-	handshakeTimeout time.Duration
-	writeTimeout     time.Duration
-	syncToken        *rollingCounter
-	remoteID         *rollingCounter
-	services         *serviceMap
-	token            []byte
-	signature        []byte
-	ended            bool
-	mu               sync.Mutex
-	writeMu          sync.Mutex
+	device               *adb.Device
+	conn                 net.Conn
+	authHandler          AuthHandler
+	knownKeys            *keyStore
+	reader               *PacketReader
+	version              uint32
+	maxPayload           uint32 // largest payload the client can receive
+	maxPayloadLimit      uint32 // configured cap for both directions
+	advertisedMaxPayload uint32 // largest payload this bridge can receive
+	authorized           bool
+	handshakeDone        bool
+	deviceID             []byte
+	shellInterceptor     *ShellInterceptor
+	handshakeTimeout     time.Duration
+	writeTimeout         time.Duration
+	syncToken            *rollingCounter
+	remoteID             *rollingCounter
+	services             *serviceMap
+	token                []byte
+	signature            []byte
+	ended                bool
+	mu                   sync.Mutex
+	writeMu              sync.Mutex
 }
 
 // newSocket creates a socket from a client connection.
@@ -75,21 +83,33 @@ func newSocket(device *adb.Device, conn net.Conn, authHandler AuthHandler, opts 
 		deviceID = buildDeviceID("unknown")
 	}
 
+	// MaxPayload caps the payload in both directions: what the bridge accepts
+	// from the client and the largest chunk it sends back. Zero means the ADB
+	// maximum, and the floor keeps broken configurations from stalling every
+	// transfer at one-byte packets.
+	payloadLimit := min(opts.MaxPayload, maxPacketDataSize)
+	if payloadLimit == 0 {
+		payloadLimit = maxPacketDataSize
+	}
+	payloadLimit = max(payloadLimit, defaultMaxPayload)
+
 	s := &socket{
-		device:           device,
-		conn:             conn,
-		authHandler:      authHandler,
-		knownKeys:        knownKeys,
-		reader:           NewPacketReader(conn),
-		version:          1,
-		maxPayload:       4096,
-		deviceID:         deviceID,
-		shellInterceptor: opts.ShellInterceptor,
-		handshakeTimeout: opts.HandshakeTimeout,
-		writeTimeout:     opts.WriteTimeout,
-		syncToken:        newRollingCounter(UINT32_MAX),
-		remoteID:         newRollingCounter(UINT32_MAX),
-		services:         newServiceMap(),
+		device:               device,
+		conn:                 conn,
+		authHandler:          authHandler,
+		knownKeys:            knownKeys,
+		reader:               NewPacketReader(conn),
+		version:              1,
+		maxPayload:           defaultMaxPayload,
+		maxPayloadLimit:      payloadLimit,
+		advertisedMaxPayload: payloadLimit,
+		deviceID:             deviceID,
+		shellInterceptor:     opts.ShellInterceptor,
+		handshakeTimeout:     opts.HandshakeTimeout,
+		writeTimeout:         opts.WriteTimeout,
+		syncToken:            newRollingCounter(UINT32_MAX),
+		remoteID:             newRollingCounter(UINT32_MAX),
+		services:             newServiceMap(),
 	}
 
 	if tcpConn, ok := conn.(*net.TCPConn); ok {
@@ -226,8 +246,15 @@ func (s *socket) handleConnectionPacket(packet *Packet) error {
 
 	// The bridge always answers with its own version (1). On the wire
 	// Swap32(1) == 0x01000000 == A_VERSION_MIN, which every adb host accepts.
+	//
+	// ADB is stop-and-wait: the sender waits for an A_OKAY for every A_WRTE,
+	// so bulk throughput over a link with RTT is limited to maxPayload/RTT.
+	// The old UINT16_MAX cap made a 50 ms link transfer at ~0.5 MB/s. Large
+	// payloads need correspondingly fewer round trips, so honour what the
+	// client advertises (modern adb uses 1 MiB, the same cap PacketReader
+	// enforces) without exceeding the configured limit.
 	s.mu.Lock()
-	s.maxPayload = min(packet.Arg1, UINT16_MAX)
+	s.maxPayload = min(packet.Arg1, s.maxPayloadLimit)
 	s.mu.Unlock()
 
 	token := make([]byte, TOKEN_LENGTH)
@@ -346,7 +373,7 @@ func (s *socket) sendCNXN() error {
 	}
 	s.handshakeDone = true
 	version := s.version
-	maxPayload := s.maxPayload
+	maxPayload := s.advertisedMaxPayload
 	deviceID := s.deviceID
 	s.mu.Unlock()
 

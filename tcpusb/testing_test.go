@@ -293,8 +293,15 @@ func (c *rawClient) mustRead() *Packet {
 // it challenges again and expects the public key.
 func (c *rawClient) handshake() {
 	c.t.Helper()
+	c.handshakeWithMax(65536)
+}
 
-	c.send(A_CNXN, 0x01000001, 65536, []byte("host::features=shell_v2\x00"))
+// handshakeWithMax is handshake with a specific client-advertised max payload,
+// returning the CNXN packet the bridge answered with.
+func (c *rawClient) handshakeWithMax(maxPayload uint32) *Packet {
+	c.t.Helper()
+
+	c.send(A_CNXN, 0x01000001, maxPayload, []byte("host::features=shell_v2\x00"))
 
 	p := c.mustRead()
 	if p.Command != A_AUTH || p.Arg0 != AUTH_TOKEN {
@@ -305,7 +312,7 @@ func (c *rawClient) handshake() {
 
 	p = c.mustRead()
 	if p.Command == A_CNXN {
-		return
+		return p
 	}
 	if p.Command != A_AUTH || p.Arg0 != AUTH_TOKEN {
 		c.t.Fatalf("expected AUTH token after signature, got %s arg0=%d", p.String(), p.Arg0)
@@ -317,6 +324,7 @@ func (c *rawClient) handshake() {
 	if p.Command != A_CNXN {
 		c.t.Fatalf("expected CNXN, got %s", p.String())
 	}
+	return p
 }
 
 func (c *rawClient) open(service string) uint32 {

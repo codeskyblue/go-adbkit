@@ -52,7 +52,7 @@ time=2025-12-10T18:52:27.000+08:00 level=INFO msg="Calling service" name="shell:
 time=2025-12-10T18:52:27.000+08:00 level=DEBUG msg="Services active" count=1
 time=2025-12-10T18:52:27.000+08:00 level=DEBUG msg="I:A_OPEN" packet="OPEN arg0=3012628 arg1=0 length=10"
 time=2025-12-10T18:52:27.000+08:00 level=DEBUG msg="O:A_OKAY"
-time=2025-12-10T18:52:27.000+08:00 level=DEBUG msg="O:A_WRTE"
+time=2025-12-10T18:52:27.000+08:00 level=DEBUG msg="O:A_WRTE" length=65535
 time=2025-12-10T18:52:27.000+08:00 level=DEBUG msg="I:A_OKAY" packet="OKAY arg0=3012628 arg1=2 length=0"
 ```
 
