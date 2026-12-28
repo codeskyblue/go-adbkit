@@ -39,7 +39,7 @@ time=2025-12-10T18:52:27.000+08:00 level=INFO msg="Calling service" name="shell:
 ```
 time=2025-12-10T18:52:27.000+08:00 level=INFO msg="Starting USB-to-TCP bridge" device=192.168.0.95:4575 port=6174
 time=2025-12-10T18:52:27.000+08:00 level=INFO msg="TCP-USB bridge listening" address=:6174
-time=2025-12-10T18:52:27.000+08:00 level=DEBUG msg="I:A_CNXN" packet="CNXN arg0=16777217 arg1=65535 length=218"
+time=2025-12-10T18:52:27.000+08:00 level=DEBUG msg="I:A_CNXN" packet="CNXN arg0=16777217 arg1=1048576 length=218"
 time=2025-12-10T18:52:27.000+08:00 level=DEBUG msg="Created challenge" token="WiV2LDJYzFaX09hiyzxivTGhWyc="
 time=2025-12-10T18:52:27.000+08:00 level=DEBUG msg="O:A_AUTH"
 time=2025-12-10T18:52:27.000+08:00 level=DEBUG msg="I:A_AUTH" packet="AUTH arg0=2 arg1=0 length=256"

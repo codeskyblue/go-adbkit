@@ -82,10 +82,10 @@ func newSocket(device *adb.Device, conn net.Conn, authHandler AuthHandler, opts 
 		deviceID = buildDeviceID("unknown")
 	}
 
-	// MaxPayload caps the payload in both directions: what the bridge accepts
-	// from the client and the largest chunk it sends back. Zero means the ADB
-	// maximum, and the floor keeps broken configurations from stalling every
-	// transfer at one-byte packets.
+	// MaxPayload caps the payload advertised to the client and the largest
+	// chunk the bridge forwards from the device to it; it is not an inbound
+	// size limit. Zero means the ADB maximum, and the floor keeps broken
+	// configurations from stalling every transfer at one-byte packets.
 	payloadLimit := min(opts.MaxPayload, maxPacketDataSize)
 	if payloadLimit == 0 {
 		payloadLimit = maxPacketDataSize
@@ -258,7 +258,7 @@ func (s *socket) handleConnectionPacket(packet *Packet) error {
 	s.mu.Unlock()
 
 	if packet.Arg1 == 0 {
-		slog.Warn("Client advertised zero max payload; device output cannot be forwarded")
+		slog.Debug("Client advertised zero max payload; device output cannot be forwarded")
 	}
 	slog.Debug("Negotiated max payload", "client", packet.Arg1, "bridge", limit, "outgoing", outgoing)
 
