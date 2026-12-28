@@ -40,10 +40,13 @@ type ServerOptions struct {
 	// KeepAlivePeriod is the TCP keepalive period for client connections.
 	// Zero means DefaultKeepAlivePeriod.
 	KeepAlivePeriod time.Duration
-	// MaxPayload caps the ADB packet payload the bridge negotiates in both
-	// directions. Zero means 1 MiB (the ADB maximum); values below 4096 are
-	// raised to 4096. A lower cap reduces memory use per streaming service but
-	// adds WRTE/OKAY round trips, which costs throughput on links with RTT.
+	// MaxPayload caps the payload the bridge advertises to clients and the
+	// largest chunk it forwards from the device to them. Zero means 1 MiB (the
+	// ADB maximum); values below 4096 are raised to 4096. A lower cap reduces
+	// memory use per streaming service but adds WRTE/OKAY round trips, which
+	// costs throughput on links with RTT. Oversized packets sent by a
+	// misbehaving client are still accepted up to the ADB maximum; this is not
+	// an inbound size limit.
 	MaxPayload uint32
 	// ShellInterceptor handles shell-like service requests (shell:, shell,v2...
 	// and exec:) inside the bridge instead of forwarding them to the device.

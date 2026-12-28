@@ -318,6 +318,7 @@ func (s *interceptedService) writeOutput(data []byte) error {
 
 		maxPayload := s.socket.MaxPayload()
 		if maxPayload == 0 {
+			slog.Debug("Cannot write shell output: client advertised no payload capacity")
 			s.mu.Unlock()
 			return nil
 		}
